@@ -32,7 +32,7 @@ using namespace bssl;
 static void set_unused_bits(ASN1_BIT_STRING *str, uint8_t unused_bits) {
   assert(unused_bits < 8);
   assert(unused_bits == 0 || str->length > 0);
-  // |ASN1_STRING_FLAG_BITS_LEFT| and the bottom 3 bits encode |padding|.
+  // `ASN1_STRING_FLAG_BITS_LEFT` and the bottom 3 bits encode `padding`.
   str->flags &= ~0x07;
   str->flags |= ASN1_STRING_FLAG_BITS_LEFT | unused_bits;
 }
@@ -266,6 +266,9 @@ int ASN1_BIT_STRING_set_bit(ASN1_BIT_STRING *a, int n, int value) {
 int ASN1_BIT_STRING_get_bit(const ASN1_BIT_STRING *a, int n) {
   int w, v;
 
+  if (n < 0) {
+    return 0;
+  }
   w = n / 8;
   v = 1 << (7 - (n & 0x07));
   if ((a == nullptr) || (a->length < (w + 1)) || (a->data == nullptr)) {
