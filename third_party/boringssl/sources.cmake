@@ -95,6 +95,7 @@ set(crypto_sources
   ${BORINGSSL_ROOT}src/crypto/cpu_arm_linux.cc
   ${BORINGSSL_ROOT}src/crypto/cpu_intel.cc
   ${BORINGSSL_ROOT}src/crypto/crypto.cc
+  ${BORINGSSL_ROOT}src/crypto/curve25519/cpace.cc
   ${BORINGSSL_ROOT}src/crypto/curve25519/curve25519.cc
   ${BORINGSSL_ROOT}src/crypto/curve25519/curve25519_64_adx.cc
   ${BORINGSSL_ROOT}src/crypto/curve25519/spake25519.cc
@@ -102,6 +103,7 @@ set(crypto_sources
   ${BORINGSSL_ROOT}src/crypto/dh/dh_asn1.cc
   ${BORINGSSL_ROOT}src/crypto/dh/params.cc
   ${BORINGSSL_ROOT}src/crypto/digest/digest_extra.cc
+  ${BORINGSSL_ROOT}src/crypto/digest/p_keccak.cc
   ${BORINGSSL_ROOT}src/crypto/dsa/dsa.cc
   ${BORINGSSL_ROOT}src/crypto/dsa/dsa_asn1.cc
   ${BORINGSSL_ROOT}src/crypto/ec/ec_asn1.cc
@@ -124,6 +126,7 @@ set(crypto_sources
   ${BORINGSSL_ROOT}src/crypto/evp/p_mldsa.cc
   ${BORINGSSL_ROOT}src/crypto/evp/p_mlkem.cc
   ${BORINGSSL_ROOT}src/crypto/evp/p_rsa.cc
+  ${BORINGSSL_ROOT}src/crypto/evp/p_slhdsa.cc
   ${BORINGSSL_ROOT}src/crypto/evp/p_x25519.cc
   ${BORINGSSL_ROOT}src/crypto/evp/p_xwing.cc
   ${BORINGSSL_ROOT}src/crypto/evp/pbkdf.cc
@@ -136,7 +139,6 @@ set(crypto_sources
   ${BORINGSSL_ROOT}src/crypto/fuzzer_mode.cc
   ${BORINGSSL_ROOT}src/crypto/hpke/hpke.cc
   ${BORINGSSL_ROOT}src/crypto/hrss/hrss.cc
-  ${BORINGSSL_ROOT}src/crypto/kyber/kyber.cc
   ${BORINGSSL_ROOT}src/crypto/lhash/lhash.cc
   ${BORINGSSL_ROOT}src/crypto/md4/md4.cc
   ${BORINGSSL_ROOT}src/crypto/md5/md5.cc
@@ -167,7 +169,6 @@ set(crypto_sources
   ${BORINGSSL_ROOT}src/crypto/rand/forkunsafe.cc
   ${BORINGSSL_ROOT}src/crypto/rand/getentropy.cc
   ${BORINGSSL_ROOT}src/crypto/rand/ios.cc
-  ${BORINGSSL_ROOT}src/crypto/rand/passive.cc
   ${BORINGSSL_ROOT}src/crypto/rand/rand.cc
   ${BORINGSSL_ROOT}src/crypto/rand/trusty.cc
   ${BORINGSSL_ROOT}src/crypto/rand/urandom.cc
@@ -237,6 +238,7 @@ set(crypto_sources
   ${BORINGSSL_ROOT}src/crypto/x509/x509_def.cc
   ${BORINGSSL_ROOT}src/crypto/x509/x509_ext.cc
   ${BORINGSSL_ROOT}src/crypto/x509/x509_lu.cc
+  ${BORINGSSL_ROOT}src/crypto/x509/x509_mtc.cc
   ${BORINGSSL_ROOT}src/crypto/x509/x509_obj.cc
   ${BORINGSSL_ROOT}src/crypto/x509/x509_req.cc
   ${BORINGSSL_ROOT}src/crypto/x509/x509_set.cc
@@ -274,6 +276,7 @@ set(crypto_sources_apple_aarch64
   ${BORINGSSL_ROOT}gen/bcm/ghashv8-armv8-apple.S
   ${BORINGSSL_ROOT}gen/bcm/p256-armv8-asm-apple.S
   ${BORINGSSL_ROOT}gen/bcm/p256_beeu-armv8-asm-apple.S
+  ${BORINGSSL_ROOT}gen/bcm/p384-armv8-asm-apple.S
   ${BORINGSSL_ROOT}gen/bcm/sha1-armv8-apple.S
   ${BORINGSSL_ROOT}gen/bcm/sha256-armv8-apple.S
   ${BORINGSSL_ROOT}gen/bcm/sha512-armv8-apple.S
@@ -303,6 +306,7 @@ set(crypto_sources_apple_x86_64
   ${BORINGSSL_ROOT}gen/bcm/ghash-x86_64-apple.S
   ${BORINGSSL_ROOT}gen/bcm/p256-x86_64-asm-apple.S
   ${BORINGSSL_ROOT}gen/bcm/p256_beeu-x86_64-asm-apple.S
+  ${BORINGSSL_ROOT}gen/bcm/p384-x86_64-asm-apple.S
   ${BORINGSSL_ROOT}gen/bcm/rdrand-x86_64-apple.S
   ${BORINGSSL_ROOT}gen/bcm/rsaz-avx2-apple.S
   ${BORINGSSL_ROOT}gen/bcm/sha1-586-apple.S
@@ -332,6 +336,7 @@ set(crypto_sources_linux_aarch64
   ${BORINGSSL_ROOT}gen/bcm/ghashv8-armv8-linux.S
   ${BORINGSSL_ROOT}gen/bcm/p256-armv8-asm-linux.S
   ${BORINGSSL_ROOT}gen/bcm/p256_beeu-armv8-asm-linux.S
+  ${BORINGSSL_ROOT}gen/bcm/p384-armv8-asm-linux.S
   ${BORINGSSL_ROOT}gen/bcm/sha1-armv8-linux.S
   ${BORINGSSL_ROOT}gen/bcm/sha256-armv8-linux.S
   ${BORINGSSL_ROOT}gen/bcm/sha512-armv8-linux.S
@@ -382,6 +387,7 @@ set(crypto_sources_linux_x86_64
   ${BORINGSSL_ROOT}gen/bcm/ghash-x86_64-linux.S
   ${BORINGSSL_ROOT}gen/bcm/p256-x86_64-asm-linux.S
   ${BORINGSSL_ROOT}gen/bcm/p256_beeu-x86_64-asm-linux.S
+  ${BORINGSSL_ROOT}gen/bcm/p384-x86_64-asm-linux.S
   ${BORINGSSL_ROOT}gen/bcm/rdrand-x86_64-linux.S
   ${BORINGSSL_ROOT}gen/bcm/rsaz-avx2-linux.S
   ${BORINGSSL_ROOT}gen/bcm/sha1-x86_64-linux.S
@@ -411,6 +417,7 @@ set(crypto_sources_win_aarch64
   ${BORINGSSL_ROOT}gen/bcm/ghashv8-armv8-win.S
   ${BORINGSSL_ROOT}gen/bcm/p256-armv8-asm-win.S
   ${BORINGSSL_ROOT}gen/bcm/p256_beeu-armv8-asm-win.S
+  ${BORINGSSL_ROOT}gen/bcm/p384-armv8-asm-win.S
   ${BORINGSSL_ROOT}gen/bcm/sha1-armv8-win.S
   ${BORINGSSL_ROOT}gen/bcm/sha256-armv8-win.S
   ${BORINGSSL_ROOT}gen/bcm/sha512-armv8-win.S
@@ -444,6 +451,7 @@ set(crypto_sources_win_x86_64
   ${BORINGSSL_ROOT}gen/bcm/ghash-x86_64-win.asm
   ${BORINGSSL_ROOT}gen/bcm/p256-x86_64-asm-win.asm
   ${BORINGSSL_ROOT}gen/bcm/p256_beeu-x86_64-asm-win.asm
+  ${BORINGSSL_ROOT}gen/bcm/p384-x86_64-asm-win.asm
   ${BORINGSSL_ROOT}gen/bcm/rdrand-x86_64-win.asm
   ${BORINGSSL_ROOT}gen/bcm/rsaz-avx2-win.asm
   ${BORINGSSL_ROOT}gen/bcm/sha1-x86_64-win.asm
