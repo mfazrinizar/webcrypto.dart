@@ -43,9 +43,11 @@ namespace mldsa {
 namespace {
 
 namespace fips {
+
 void ensure_keygen_self_test();
 void ensure_sign_self_test();
 void ensure_verify_self_test();
+
 }  // namespace fips
 
 constexpr int kDegree = 256;
@@ -62,8 +64,9 @@ constexpr uint32_t kPrime = 8380417;
 constexpr uint32_t kPrimeNegInverse = 4236238847;
 constexpr int kDroppedBits = 13;
 constexpr uint32_t kHalfPrime = (kPrime - 1) / 2;
-// 256^-1 mod kPrime, in Montgomery form.
-constexpr uint32_t kInverseDegreeMontgomery = 41978;
+// 256^-1 ⋅ R² mod kPrime. This is not 256^-1 in Montgomery form, but 256^-1
+// doubly-converted to Montgomery form.
+constexpr uint32_t kInverseDegreeDoubleMontgomery = 41978;
 
 // Constants that vary depending on ML-DSA size.
 //
@@ -219,6 +222,9 @@ struct vector {
 
 template <int K, int L>
 struct matrix {
+  enum { kAllowUniquePtr = true };
+  matrix() {}
+
   scalar v[K][L];
 };
 
@@ -303,36 +309,24 @@ inline uint32_t reduce_once(uint32_t x) {
   // We usually add value barriers to selects because Clang turns consecutive
   // selects with the same condition into a branch instead of CMOV/CSEL. This
   // condition does not occur in ML-DSA, so omitting it seems to be generally
-  // safe. However, see |coefficient_from_nibble|.
-  return (mask & x) | (~mask & subtracted);
+  // safe. However, see `coefficient_from_nibble`.
+  return subtracted + (mask & kPrime);
 }
 
-// Returns the absolute value in constant time, interpreting the high bit as a
-// sign bit.
-inline uint32_t abs_signed(uint32_t x) {
-  // return is_negative(x) ? -x : x;
-  uint32_t mask = 0u - (x >> 31);
-  return constant_time_select_32(mask, 0u - x, x);
-}
-
-// Returns the absolute value modulo kPrime.
-inline uint32_t abs_mod_prime(uint32_t x) {
-  declassify_assert(x < kPrime);
-  // return x <= kHalfPrime ? x : kPrime - x;
-  uint32_t mask = x - kHalfPrime - 1;
-  mask = 0u - (mask >> 31);
-  return constant_time_select_32(mask, x, kPrime - x);
-}
-
-// Returns the maximum of two values in constant time. Each value must be less
-// than kPrime.
-inline uint32_t maximum_reduced(uint32_t x, uint32_t y) {
-  declassify_assert(x < kPrime);
-  declassify_assert(y < kPrime);
-  // return x < y ? y : x;
-  uint32_t mask = x - y;
-  mask = 0u - (mask >> 31);
-  return constant_time_select_32(mask, y, x);
+// reduce_from_u32 returns `x mod kPrime`. `x` can be any `uint32_t`.
+inline uint32_t reduce_from_u32(uint32_t x) {
+  // kPrime is 2^23 - 2^13 + 1. We first split `x` into the upper 9 bits and the
+  // lower 23 bits:
+  uint32_t hi = x >> 23, lo = x & ((uint32_t{1} << 23) - 1);
+  // 2^23 = 2^13 - 1 mod kPrime
+  //    x = hi * 2^23 + lo
+  //      = hi * 2^13 - hi + lo mod kPrime
+  //
+  // This value does not overflow and is below 2 * kPrime. We can `reduce_once`.
+  static constexpr uint32_t kMaxHi = UINT32_MAX >> 23;
+  static constexpr uint32_t kMaxLo = (uint32_t{1} << 23) - 1;
+  static_assert((kMaxHi << 13) - kMaxHi + kMaxLo < 2 * kPrime);
+  return reduce_once((hi << 13) - hi + lo);
 }
 
 inline uint32_t mod_sub(uint32_t a, uint32_t b) {
@@ -341,8 +335,8 @@ inline uint32_t mod_sub(uint32_t a, uint32_t b) {
   uint32_t r = a - b;
   // return r < 0 ? r + kPrime : r;
   uint32_t mask = 0u - (r >> 31);
-  // See |reduce_once| for why this does not have a value barrier.
-  return (mask & (r + kPrime)) | (~mask & r);
+  // See `reduce_once` for why this does not have a value barrier.
+  return r + (mask & kPrime);
 }
 
 inline void scalar_add(scalar *out, const scalar *lhs, const scalar *rhs) {
@@ -357,17 +351,27 @@ inline void scalar_sub(scalar *out, const scalar *lhs, const scalar *rhs) {
   }
 }
 
-inline uint32_t reduce_montgomery(uint64_t x) {
+// reduce_montgomery_partial returns a number equivalent to x * R^-1 mod kPrime.
+// The output is less than 2 * kPrime. `x` must be at most kPrime * 2^32.
+inline uint32_t reduce_montgomery_partial(uint64_t x) {
   declassify_assert(x <= ((uint64_t)kPrime << 32));
   uint64_t a = (uint32_t)x * kPrimeNegInverse;
   uint64_t b = x + a * kPrime;
   declassify_assert((b & 0xffffffff) == 0);
-  uint32_t c = b >> 32;
-  return reduce_once(c);
+  return b >> 32;
 }
 
-// Multiply two scalars in the number theoretically transformed state.
-inline void scalar_mult(scalar *out, const scalar *lhs, const scalar *rhs) {
+// reduce_montgomery returns x * R^-1 mod kPrime, fully reduced. `x` must be at
+// most kPrime * 2^32.
+inline uint32_t reduce_montgomery(uint64_t x) {
+  return reduce_once(reduce_montgomery_partial(x));
+}
+
+// Montgomery-multiply two scalars in the number theoretically transformed
+// state. Each term gains an extra R^-1 term, which is expected to be canceled
+// by `scalar_inverse_ntt_montgomery`.
+inline void scalar_mult_montgomery(scalar *out, const scalar *lhs,
+                                   const scalar *rhs) {
   for (int i = 0; i < kDegree; i++) {
     out->c[i] = reduce_montgomery((uint64_t)lhs->c[i] * (uint64_t)rhs->c[i]);
   }
@@ -377,63 +381,100 @@ inline void scalar_mult(scalar *out, const scalar *lhs, const scalar *rhs) {
 //
 // FIPS 204, Algorithm 41 (`NTT`).
 inline void scalar_ntt(scalar *s) {
-  // Step: 1, 2, 4, 8, ..., 128
-  // Offset: 128, 64, 32, 16, ..., 1
-  int offset = kDegree;
-  for (int step = 1; step < kDegree; step <<= 1) {
-    offset >>= 1;
-    int k = 0;
-    for (int i = 0; i < step; i++) {
-      assert(k == 2 * offset * i);
-      const uint32_t step_root = kNTTRootsMontgomery[step + i];
-      for (int j = k; j < k + offset; j++) {
-        uint32_t even = s->c[j];
-        // |reduce_montgomery| works on values up to kPrime*R and R > 2*kPrime.
-        // |step_root| < kPrime because it's static data. |s->c[...]| is <
-        // kPrime by the invariants of that struct.
-        uint32_t odd =
-            reduce_montgomery((uint64_t)step_root * (uint64_t)s->c[j + offset]);
-        s->c[j] = reduce_once(odd + even);
-        s->c[j + offset] = mod_sub(even, odd);
-      }
-      k += 2 * offset;
-    }
+  // Manually unrolled loop to maximize vectorization.
+  //
+  // Intermediate values of `s` are not fully reduced. `ITER` writes to every
+  // element of `s` exactly once. Each write adds less than 2*kPrime to some
+  // value from the previous iteration. After eight iterations, each element
+  // will be less than 17*kPrime. This fits in `uint32_t`, so we never overflow.
+#define ITER(step, offset)                                                    \
+  {                                                                           \
+    int k = 0;                                                                \
+    for (int i = 0; i < step; i++) {                                          \
+      const uint32_t step_root = kNTTRootsMontgomery[step + i];               \
+      for (int j = k; j < k + offset; j++) {                                  \
+        uint32_t even = s->c[j];                                              \
+        /* `reduce_montgomery_partial` works on values up to kPrime*R.        \
+         * `step_root < kPrime` because it's static data. `s->c[...] < R`     \
+         * because it's 32-bit. */                                            \
+        uint32_t odd = reduce_montgomery_partial(uint64_t{step_root} *        \
+                                                 uint64_t{s->c[j + offset]}); \
+        s->c[j] = even + odd;                                                 \
+        s->c[j + offset] = even + 2 * kPrime - odd;                           \
+      }                                                                       \
+      k += 2 * offset;                                                        \
+    }                                                                         \
+  }
+
+  ITER(1, 128)
+  ITER(2, 64)
+  ITER(4, 32)
+  ITER(8, 16)
+  ITER(16, 8)
+  ITER(32, 4)
+  ITER(64, 2)
+  ITER(128, 1)
+  static_assert(kDegree == 256);
+#undef ITER
+
+  // Now `s` is correct but the elements are not fully reduced. Reduce them.
+  for (int i = 0; i < kDegree; i++) {
+    s->c[i] = reduce_from_u32(s->c[i]);
   }
 }
 
-// In place inverse number theoretic transform of a given scalar.
+// In place inverse number theoretic transform of a given scalar, but with each
+// term multiplied by an extra factor of R. This is function is intended to be
+// used with products that have gone through `reduce_montgomery` one extra time,
+// so the extra R^-1 term is canceled out.
 //
 // FIPS 204, Algorithm 42 (`NTT^-1`).
-inline void scalar_inverse_ntt(scalar *s) {
-  // Step: 128, 64, 32, 16, ..., 1
-  // Offset: 1, 2, 4, 8, ..., 128
-  int step = kDegree;
-  for (int offset = 1; offset < kDegree; offset <<= 1) {
-    step >>= 1;
-    int k = 0;
-    for (int i = 0; i < step; i++) {
-      assert(k == 2 * offset * i);
-      const uint32_t step_root =
-          kPrime - kNTTRootsMontgomery[step + (step - 1 - i)];
-      for (int j = k; j < k + offset; j++) {
-        uint32_t even = s->c[j];
-        uint32_t odd = s->c[j + offset];
-        s->c[j] = reduce_once(odd + even);
-
-        // |reduce_montgomery| works on values up to kPrime*R and R > 2*kPrime.
-        // kPrime + even < 2*kPrime because |even| < kPrime, by the invariants
-        // of that structure. Thus kPrime + even - odd < 2*kPrime because odd >=
-        // 0, because it's unsigned and less than kPrime. Lastly step_root <
-        // kPrime, because |kNTTRootsMontgomery| is static data.
-        s->c[j + offset] = reduce_montgomery((uint64_t)step_root *
-                                             (uint64_t)(kPrime + even - odd));
-      }
-      k += 2 * offset;
-    }
+inline void scalar_inverse_ntt_montgomery(scalar *s) {
+  // Manually unrolled loop to maximize vectorization.
+  //
+  // Intermediate values of `s` are not fully reduced. `ITER` writes
+  // to every element of `s` exactly once. Each write either adds two values
+  // from the previous iteration, or is at most 2 * kPrime. After eight
+  // iterations, each element will be less than 2⁸ * kPrime = 256 * kPrime.
+  // This fits in `uint32_t`, so we never overflow.
+#define ITER(step, offset)                                                  \
+  {                                                                         \
+    int k = 0;                                                              \
+    for (int i = 0; i < step; i++) {                                        \
+      const uint32_t step_root =                                            \
+          kPrime - kNTTRootsMontgomery[step + (step - 1 - i)];              \
+      for (int j = k; j < k + offset; j++) {                                \
+        uint32_t even = s->c[j];                                            \
+        uint32_t odd = s->c[j + offset];                                    \
+        s->c[j] = odd + even;                                               \
+        /* `reduce_montgomery_partial` works on values up to kPrime*R.      \
+         * `step_root < kPrime` because it's static data. The other term is \
+         * less than R because it's 32-bit, and does not overflow because   \
+         * `odd` is at most 128 * kPrime per the above. */                  \
+        s->c[j + offset] = reduce_montgomery_partial(                       \
+            uint64_t{step_root} * uint64_t{128 * kPrime + even - odd});     \
+      }                                                                     \
+      k += 2 * offset;                                                      \
+    }                                                                       \
   }
+
+  ITER(128, 1)
+  ITER(64, 2)
+  ITER(32, 4)
+  ITER(16, 8)
+  ITER(8, 16)
+  ITER(4, 32)
+  ITER(2, 64)
+  ITER(1, 128)
+  static_assert(kDegree == 256);
+#undef ITER
+
+  // `kInverseDegreeDoubleMontgomery` has been double-converted to Montgomery
+  // form, so the result is an extra R term in the final result. This also fully
+  // reduces the partially-reduced values above.
   for (int i = 0; i < kDegree; i++) {
-    s->c[i] = reduce_montgomery((uint64_t)s->c[i] *
-                                (uint64_t)kInverseDegreeMontgomery);
+    s->c[i] = reduce_montgomery(uint64_t{s->c[i]} *
+                                uint64_t{kInverseDegreeDoubleMontgomery});
   }
 }
 
@@ -459,10 +500,10 @@ inline void vector_sub(vector<X> *out, const vector<X> *lhs,
 }
 
 template <int X>
-inline void vector_mult_scalar(vector<X> *out, const vector<X> *lhs,
-                               const scalar *rhs) {
+inline void vector_mult_scalar_montgomery(vector<X> *out, const vector<X> *lhs,
+                                          const scalar *rhs) {
   for (int i = 0; i < X; i++) {
-    scalar_mult(&out->v[i], &lhs->v[i], rhs);
+    scalar_mult_montgomery(&out->v[i], &lhs->v[i], rhs);
   }
 }
 
@@ -474,21 +515,30 @@ inline void vector_ntt(vector<X> *a) {
 }
 
 template <int X>
-inline void vector_inverse_ntt(vector<X> *a) {
+inline void vector_inverse_ntt_montgomery(vector<X> *a) {
   for (int i = 0; i < X; i++) {
-    scalar_inverse_ntt(&a->v[i]);
+    scalar_inverse_ntt_montgomery(&a->v[i]);
   }
 }
 
+// matrix_mult_montgomery sets `out` to `m` times `a`, both in the number
+// theoretically transformed state and fully reduced. Like
+// `scalar_mult_montgomery`, each term gains an extra R^-1 factor.
 template <int K, int L>
-inline void matrix_mult(vector<K> *out, const matrix<K, L> *m,
-                        const vector<L> *a) {
-  vector_zero(out);
+inline void matrix_mult_montgomery(vector<K> *out, const matrix<K, L> *m,
+                                   const vector<L> *a) {
+  // Rather than reducing every product, sum the L products for each
+  // coefficient and reduce once. The sum is at most L * (kPrime - 1)^2, which
+  // is within the range `reduce_montgomery` accepts.
+  static_assert(uint64_t{L} * (kPrime - 1) * (kPrime - 1) <=
+                (uint64_t{kPrime} << 32));
   for (int i = 0; i < K; i++) {
-    for (int j = 0; j < L; j++) {
-      scalar product;
-      scalar_mult(&product, &m->v[i][j], &a->v[j]);
-      scalar_add(&out->v[i], &out->v[i], &product);
+    for (int n = 0; n < kDegree; n++) {
+      uint64_t sum = 0;
+      for (int j = 0; j < L; j++) {
+        sum += uint64_t{m->v[i][j].c[n]} * a->v[j].c[n];
+      }
+      out->v[i].c[n] = reduce_montgomery(sum);
     }
   }
 }
@@ -514,12 +564,12 @@ inline void power2_round(uint32_t *r1, uint32_t *r0, uint32_t r) {
 
 // Scale back previously rounded value.
 inline void scale_power2_round(uint32_t *out, uint32_t r1) {
-  // Pre-condition: 0 <= r1 <= 2^10 - 1
+  // Pre-condition: 0 ≤ r1 ≤ 2^10 - 1
   assert(r1 < (1u << 10));
 
   *out = r1 << kDroppedBits;
 
-  // Post-condition: 0 <= out <= 2^23 - 2^13 = kPrime - 1
+  // Post-condition: 0 ≤ out ≤ 2^23 - 2^13 = kPrime - 1
   assert(*out < kPrime);
 }
 
@@ -542,7 +592,7 @@ inline uint32_t high_bits(uint32_t x) {
     // Below is the formula taken from the reference implementation.
     //
     // Here, Gamma2 == 2^18 - 2^8
-    // This returns ((ceil(x / 2^7) * (2^10 + 1) + 2^21) / 2^22) mod 2^4
+    // This returns ((ceil(x / 2^7) ⋅ (2^10 + 1) + 2^21) / 2^22) mod 2^4
     r1 = (r1 * 1025 + (1 << 21)) >> 22;
     r1 &= 15;
   } else if constexpr (prime_minus_one_over_gamma2<K>() == 88) {
@@ -551,7 +601,7 @@ inline uint32_t high_bits(uint32_t x) {
     r1 = (r1 * 11275 + (1 << 23)) >> 24;
 
     // For corner-case r1 = (Q-1)/(2 gamma2) = 44, we have to set r1=0.
-    r1 ^= ((uint32_t)(((int32_t)(43 - r1)) >> 31)) & r1;
+    r1 ^= ((uint32_t)(((int32_t)(43 - r1)) >> 31)) & 44u;
   }
   return r1;
 }
@@ -600,8 +650,8 @@ inline uint32_t use_hint_vartime(uint32_t h, uint32_t r) {
   if (h) {
     if constexpr (prime_minus_one_over_gamma2<K>() == 32) {
       if (r0 > 0) {
-        // (Q-1)/(2 gamma2) = m = 16, thus |mod m| in the spec turns into |&
-        // 15|.
+        // (Q-1)/(2 gamma2) = m = 16, thus `mod m` in the spec turns into
+        // `& 15`.
         return (r1 + 1) & 15;
       } else {
         return (r1 - 1) & 15;
@@ -633,9 +683,9 @@ inline void scalar_power2_round(scalar *s1, scalar *s0, const scalar *s) {
   }
 }
 
-inline void scalar_scale_power2_round(scalar *out, const scalar *in) {
+inline void scalar_scale_power2_round(scalar *s) {
   for (int i = 0; i < kDegree; i++) {
-    scale_power2_round(&out->c[i], in->c[i]);
+    scale_power2_round(&s->c[i], s->c[i]);
   }
 }
 
@@ -650,20 +700,6 @@ template <int K>
 inline void scalar_low_bits(scalar *out, const scalar *in) {
   for (int i = 0; i < kDegree; i++) {
     out->c[i] = low_bits<K>(in->c[i]);
-  }
-}
-
-inline void scalar_max(uint32_t *max, const scalar *s) {
-  for (int i = 0; i < kDegree; i++) {
-    uint32_t abs = abs_mod_prime(s->c[i]);
-    *max = maximum_reduced(*max, abs);
-  }
-}
-
-inline void scalar_max_signed(uint32_t *max, const scalar *s) {
-  for (int i = 0; i < kDegree; i++) {
-    uint32_t abs = abs_signed(s->c[i]);
-    *max = maximum_reduced(*max, abs);
   }
 }
 
@@ -692,9 +728,9 @@ inline void vector_power2_round(vector<X> *t1, vector<X> *t0,
 }
 
 template <int X>
-inline void vector_scale_power2_round(vector<X> *out, const vector<X> *in) {
+inline void vector_scale_power2_round(vector<X> *a) {
   for (int i = 0; i < X; i++) {
-    scalar_scale_power2_round(&out->v[i], &in->v[i]);
+    scalar_scale_power2_round(&a->v[i]);
   }
 }
 
@@ -712,22 +748,41 @@ inline void vector_low_bits(vector<K> *out, const vector<K> *in) {
   }
 }
 
+// Returns 0xff..f in constant time if any x in `a` (0 <= x < kPrime) has
+// centered magnitude mod kPrime >= `bound`, i.e. bound <= x <= kPrime - bound,
+// and 0 otherwise.
 template <int X>
-inline uint32_t vector_max(const vector<X> *a) {
-  uint32_t max = 0;
+inline crypto_word_t vector_exceeds_norm(const vector<X> *a, uint32_t bound) {
+  assert(bound >= 1 && bound <= kHalfPrime);
+  const uint32_t lo = bound - 1;
+  const uint32_t hi = kPrime - bound + 1;
+  uint32_t bad = 0;
   for (int i = 0; i < X; i++) {
-    scalar_max(&max, &a->v[i]);
+    for (int j = 0; j < kDegree; j++) {
+      uint32_t x = a->v[i].c[j];
+      declassify_assert(x < kPrime);
+      bad |= (lo - x) & (x - hi);
+    }
   }
-  return max;
+  return crypto_word_t{0} - (bad >> 31);
 }
 
+// Returns 0xff..f in constant time if any signed x in `a` (|x| < kPrime) has
+// |x| >= `bound`, and 0 otherwise.
 template <int X>
-inline uint32_t vector_max_signed(const vector<X> *a) {
-  uint32_t max = 0;
+inline crypto_word_t vector_exceeds_norm_signed(const vector<X> *a,
+                                                uint32_t bound) {
+  assert(bound >= 1 && bound <= kHalfPrime);
+  const uint32_t limit = bound - 1;
+  uint32_t bad = 0;
   for (int i = 0; i < X; i++) {
-    scalar_max_signed(&max, &a->v[i]);
+    for (int j = 0; j < kDegree; j++) {
+      uint32_t x = a->v[i].c[j];
+      declassify_assert(x < kPrime || (0u - x) < kPrime);
+      bad |= (limit - x) | (limit + x);
+    }
   }
-  return max;
+  return crypto_word_t{0} - (bad >> 31);
 }
 
 // The input vector contains only zeroes and ones.
@@ -760,8 +815,12 @@ inline void vector_use_hint_vartime(vector<K> *out, const vector<K> *h,
 
 /* Bit packing */
 
+template <int bits>
+inline void scalar_encode(uint8_t *out, const scalar *s);
+
 // FIPS 204, Algorithm 16 (`SimpleBitPack`). Specialized to bitlen(b) = 4.
-inline void scalar_encode_4(uint8_t out[128], const scalar *s) {
+template <>
+inline void scalar_encode<4>(uint8_t out[128], const scalar *s) {
   // Every two elements lands on a byte boundary.
   static_assert(kDegree % 2 == 0, "kDegree must be a multiple of 2");
   for (int i = 0; i < kDegree / 2; i++) {
@@ -774,7 +833,8 @@ inline void scalar_encode_4(uint8_t out[128], const scalar *s) {
 }
 
 // FIPS 204, Algorithm 16 (`SimpleBitPack`). Specialized to bitlen(b) = 6.
-inline void scalar_encode_6(uint8_t out[192], const scalar *s) {
+template <>
+inline void scalar_encode<6>(uint8_t out[192], const scalar *s) {
   // Every four elements lands on a byte boundary.
   static_assert(kDegree % 4 == 0, "kDegree must be a multiple of 4");
   for (int i = 0; i < kDegree / 4; i++) {
@@ -793,7 +853,8 @@ inline void scalar_encode_6(uint8_t out[192], const scalar *s) {
 }
 
 // FIPS 204, Algorithm 16 (`SimpleBitPack`). Specialized to bitlen(b) = 10.
-inline void scalar_encode_10(uint8_t out[320], const scalar *s) {
+template <>
+inline void scalar_encode<10>(uint8_t out[320], const scalar *s) {
   // Every four elements lands on a byte boundary.
   static_assert(kDegree % 4 == 0, "kDegree must be a multiple of 4");
   for (int i = 0; i < kDegree / 4; i++) {
@@ -813,8 +874,12 @@ inline void scalar_encode_10(uint8_t out[320], const scalar *s) {
   }
 }
 
+template <int bits, uint32_t max>
+inline void scalar_encode_signed(uint8_t *out, const scalar *s);
+
 // FIPS 204, Algorithm 17 (`BitPack`). Specialized to bitlen(a+b) = 4 and b = 4.
-inline void scalar_encode_signed_4_4(uint8_t out[128], const scalar *s) {
+template <>
+inline void scalar_encode_signed<4, 4>(uint8_t out[128], const scalar *s) {
   // Every two elements lands on a byte boundary.
   static_assert(kDegree % 2 == 0, "kDegree must be a multiple of 2");
   for (int i = 0; i < kDegree / 2; i++) {
@@ -827,7 +892,8 @@ inline void scalar_encode_signed_4_4(uint8_t out[128], const scalar *s) {
 }
 
 // FIPS 204, Algorithm 17 (`BitPack`). Specialized to bitlen(a+b) = 3 and b = 2.
-inline void scalar_encode_signed_3_2(uint8_t out[96], const scalar *s) {
+template <>
+inline void scalar_encode_signed<3, 2>(uint8_t out[96], const scalar *s) {
   static_assert(kDegree % 8 == 0, "kDegree must be a multiple of 8");
   for (int i = 0; i < kDegree / 8; i++) {
     uint32_t a = mod_sub(2, s->c[8 * i]);
@@ -848,7 +914,9 @@ inline void scalar_encode_signed_3_2(uint8_t out[96], const scalar *s) {
 
 // FIPS 204, Algorithm 17 (`BitPack`). Specialized to bitlen(a+b) = 13 and b =
 // 2^12.
-inline void scalar_encode_signed_13_12(uint8_t out[416], const scalar *s) {
+template <>
+inline void scalar_encode_signed<13, (1u << 12)>(uint8_t out[416],
+                                                 const scalar *s) {
   static const uint32_t kMax = 1u << 12;
   // Every two elements lands on a byte boundary.
   static_assert(kDegree % 8 == 0, "kDegree must be a multiple of 8");
@@ -888,7 +956,9 @@ inline void scalar_encode_signed_13_12(uint8_t out[416], const scalar *s) {
 
 // FIPS 204, Algorithm 17 (`BitPack`). Specialized to bitlen(a+b) = 20 and b =
 // 2^19.
-inline void scalar_encode_signed_20_19(uint8_t out[640], const scalar *s) {
+template <>
+inline void scalar_encode_signed<20, (1u << 19)>(uint8_t out[640],
+                                                 const scalar *s) {
   static const uint32_t kMax = 1u << 19;
   // Every two elements lands on a byte boundary.
   static_assert(kDegree % 4 == 0, "kDegree must be a multiple of 4");
@@ -914,7 +984,9 @@ inline void scalar_encode_signed_20_19(uint8_t out[640], const scalar *s) {
 
 // FIPS 204, Algorithm 17 (`BitPack`). Specialized to bitlen(a+b) = 18 and b =
 // 2^17.
-inline void scalar_encode_signed_18_17(uint8_t out[576], const scalar *s) {
+template <>
+inline void scalar_encode_signed<18, (1u << 17)>(uint8_t out[576],
+                                                 const scalar *s) {
   static const uint32_t kMax = 1u << 17;
   static_assert(kDegree % 4 == 0, "kDegree must be a multiple of 4");
   for (int i = 0; i < kDegree / 4; i++) {
@@ -938,30 +1010,12 @@ inline void scalar_encode_signed_18_17(uint8_t out[576], const scalar *s) {
   }
 }
 
-// FIPS 204, Algorithm 17 (`BitPack`).
-inline void scalar_encode_signed(uint8_t *out, const scalar *s, int bits,
-                                 uint32_t max) {
-  if (bits == 3) {
-    assert(max == 2);
-    scalar_encode_signed_3_2(out, s);
-  } else if (bits == 4) {
-    assert(max == 4);
-    scalar_encode_signed_4_4(out, s);
-  } else if (bits == 20) {
-    assert(max == 1u << 19);
-    scalar_encode_signed_20_19(out, s);
-  } else if (bits == 18) {
-    assert(max == 1u << 17);
-    scalar_encode_signed_18_17(out, s);
-  } else {
-    assert(bits == 13);
-    assert(max == 1u << 12);
-    scalar_encode_signed_13_12(out, s);
-  }
-}
+template <int bits>
+inline void scalar_decode(scalar *out, const uint8_t *in);
 
 // FIPS 204, Algorithm 18 (`SimpleBitUnpack`). Specialized for bitlen(b) == 10.
-inline void scalar_decode_10(scalar *out, const uint8_t in[320]) {
+template <>
+inline void scalar_decode<10>(scalar *out, const uint8_t in[320]) {
   static_assert(kDegree % 4 == 0, "kDegree must be a multiple of 4");
   for (int i = 0; i < kDegree / 4; i++) {
     uint32_t v = CRYPTO_load_u32_le(&in[5 * i]);
@@ -972,9 +1026,13 @@ inline void scalar_decode_10(scalar *out, const uint8_t in[320]) {
   }
 }
 
+template <int bits, uint32_t max>
+inline int scalar_decode_signed(scalar *out, const uint8_t *in);
+
 // FIPS 204, Algorithm 19 (`BitUnpack`). Specialized to bitlen(a+b) = 4 and b =
 // 4.
-inline int scalar_decode_signed_4_4(scalar *out, const uint8_t in[128]) {
+template <>
+inline int scalar_decode_signed<4, 4>(scalar *out, const uint8_t in[128]) {
   static_assert(kDegree % 8 == 0, "kDegree must be a multiple of 8");
   for (int i = 0; i < kDegree / 8; i++) {
     uint32_t v = CRYPTO_load_u32_le(&in[4 * i]);
@@ -1003,7 +1061,8 @@ inline int scalar_decode_signed_4_4(scalar *out, const uint8_t in[128]) {
 
 // FIPS 204, Algorithm 19 (`BitUnpack`). Specialized to bitlen(a+b) = 3 and b =
 // 2.
-inline int scalar_decode_signed_3_2(scalar *out, const uint8_t in[96]) {
+template <>
+inline int scalar_decode_signed<3, 2>(scalar *out, const uint8_t in[96]) {
   uint32_t v;
   uint8_t v_bytes[sizeof(v)] = {0};
   static_assert(kDegree % 8 == 0, "kDegree must be a multiple of 8");
@@ -1036,7 +1095,9 @@ inline int scalar_decode_signed_3_2(scalar *out, const uint8_t in[96]) {
 
 // FIPS 204, Algorithm 19 (`BitUnpack`). Specialized to bitlen(a+b) = 13 and b =
 // 2^12.
-inline void scalar_decode_signed_13_12(scalar *out, const uint8_t in[416]) {
+template <>
+inline int scalar_decode_signed<13, (1u << 12)>(scalar *out,
+                                                const uint8_t in[416]) {
   static const uint32_t kMax = 1u << 12;
   static const uint32_t k13Bits = (1u << 13) - 1;
   static const uint32_t k7Bits = (1u << 7) - 1;
@@ -1059,37 +1120,37 @@ inline void scalar_decode_signed_13_12(scalar *out, const uint8_t in[416]) {
     out->c[i * 8 + 6] = mod_sub(kMax, (c >> 14) & k13Bits);
     out->c[i * 8 + 7] = mod_sub(kMax, (c >> 27) | ((uint32_t)d) << 5);
   }
+  return 1;
 }
 
 // FIPS 204, Algorithm 19 (`BitUnpack`). Specialized to bitlen(a+b) = 18 and b =
 // 2^17.
-inline void scalar_decode_signed_18_17(scalar *out, const uint8_t in[576]) {
-  static const uint32_t kMax = 1u << 17;
+template <>
+inline int scalar_decode_signed<18, (1u << 17)>(scalar *out,
+                                                const uint8_t in[576]) {
+  static constexpr uint32_t kMax = 1u << 17;
+  static constexpr uint32_t k18Bits = (1u << 18) - 1;
 
   static_assert(kDegree % 4 == 0, "kDegree must be a multiple of 4");
   for (int i = 0; i < kDegree / 4; i++) {
-    uint32_t a = uint32_t{in[9 * i]} | (uint32_t{in[9 * i + 1]} << 8) |
-                 ((uint32_t{in[9 * i + 2]} & 0x3) << 16);
-    uint32_t b = (uint32_t{in[9 * i + 2]} >> 2) |
-                 (uint32_t{in[9 * i + 3]} << 6) |
-                 ((uint32_t{in[9 * i + 4]} & 0xf) << 14);
-    uint32_t c = (uint32_t{in[9 * i + 4]} >> 4) |
-                 (uint32_t{in[9 * i + 5]} << 4) |
-                 ((uint32_t{in[9 * i + 6]} & 0x3f) << 12);
-    uint32_t d = (uint32_t{in[9 * i + 6]} >> 6) |
-                 (uint32_t{in[9 * i + 7]} << 2) |
-                 (uint32_t{in[9 * i + 8]} << 10);
-
-    out->c[i * 4] = mod_sub(kMax, a);
-    out->c[i * 4 + 1] = mod_sub(kMax, b);
-    out->c[i * 4 + 2] = mod_sub(kMax, c);
-    out->c[i * 4 + 3] = mod_sub(kMax, d);
+    uint64_t lo = CRYPTO_load_u64_le(&in[9 * i]);
+    uint8_t hi = in[9 * i + 8];
+    out->c[i * 4] = mod_sub(kMax, static_cast<uint32_t>(lo) & k18Bits);
+    out->c[i * 4 + 1] =
+        mod_sub(kMax, static_cast<uint32_t>(lo >> 18) & k18Bits);
+    out->c[i * 4 + 2] =
+        mod_sub(kMax, static_cast<uint32_t>(lo >> 36) & k18Bits);
+    out->c[i * 4 + 3] =
+        mod_sub(kMax, static_cast<uint32_t>(lo >> 54) | (uint32_t{hi} << 10));
   }
+  return 1;
 }
 
 // FIPS 204, Algorithm 19 (`BitUnpack`). Specialized to bitlen(a+b) = 20 and b =
 // 2^19.
-inline void scalar_decode_signed_20_19(scalar *out, const uint8_t in[640]) {
+template <>
+inline int scalar_decode_signed<20, (1u << 19)>(scalar *out,
+                                                const uint8_t in[640]) {
   static const uint32_t kMax = 1u << 19;
   static const uint32_t k20Bits = (1u << 20) - 1;
 
@@ -1106,33 +1167,10 @@ inline void scalar_decode_signed_20_19(scalar *out, const uint8_t in[640]) {
     out->c[i * 4 + 2] = mod_sub(kMax, (b >> 8) & k20Bits);
     out->c[i * 4 + 3] = mod_sub(kMax, (b >> 28) | ((uint32_t)c) << 4);
   }
+  return 1;
 }
 
-// FIPS 204, Algorithm 19 (`BitUnpack`).
-inline int scalar_decode_signed(scalar *out, const uint8_t *in, int bits,
-                                uint32_t max) {
-  if (bits == 3) {
-    assert(max == 2);
-    return scalar_decode_signed_3_2(out, in);
-  } else if (bits == 4) {
-    assert(max == 4);
-    return scalar_decode_signed_4_4(out, in);
-  } else if (bits == 13) {
-    assert(max == (1u << 12));
-    scalar_decode_signed_13_12(out, in);
-    return 1;
-  } else if (bits == 18) {
-    assert(max == (1u << 17));
-    scalar_decode_signed_18_17(out, in);
-    return 1;
-  } else if (bits == 20) {
-    assert(max == (1u << 19));
-    scalar_decode_signed_20_19(out, in);
-    return 1;
-  } else {
-    abort();
-  }
-}
+
 
 /* Expansion functions */
 
@@ -1140,100 +1178,260 @@ inline int scalar_decode_signed(scalar *out, const uint8_t *in, int bits,
 //
 // Rejection samples a Keccak stream to get uniformly distributed elements. This
 // is used for matrix expansion and only operates on public inputs.
-inline void scalar_from_keccak_vartime(
-    scalar *out, const uint8_t derived_seed[kRhoBytes + 2]) {
-  BORINGSSL_keccak_st keccak_ctx;
-  BORINGSSL_keccak_init(&keccak_ctx, boringssl_shake128);
-  BORINGSSL_keccak_absorb(&keccak_ctx, derived_seed, kRhoBytes + 2);
-  assert(keccak_ctx.squeeze_offset == 0);
-  assert(keccak_ctx.rate_bytes == 168);
+inline void scalar_from_keccak_block_vartime(scalar *out, int *done,
+                                             const uint8_t block[168]) {
+  // kStep is the number of loop iterations to do at once. May need to become
+  // platform dependent at some point. Must be a compile-time constant - if we
+  // ever need to runtime dispatch on it, it has to be made a template argument.
+  const size_t kStep = 2;
+
+  // Branchless sampling as long as there is enough space in the output buffer
+  // even if all sampled numbers are < `kPrime`.
+  size_t i = 0;
+  for (; i <= size_t{168 - 3 * kStep} && *done <= int{kDegree - kStep};
+       i += 3 * kStep) {
+    uint32_t d[kStep];
+    for (size_t k = 0; k < kStep; ++k) {
+      size_t bi = i + 3 * k;
+      d[k] = (uint32_t)block[bi] | ((uint32_t)block[bi + 1] << 8) |
+             (((uint32_t)block[bi + 2] & 0x7f) << 16);
+    }
+    for (size_t k = 0; k < kStep; ++k) {
+      out->c[*done] = d[k];
+      *done += d[k] < kPrime;
+    }
+  }
+
+  // Branchful "tail".
+  for (; i < 168 && *done < kDegree; i += 3) {
+    // FIPS 204, Algorithm 14 (`CoeffFromThreeBytes`).
+    uint32_t value = (uint32_t)block[i] | ((uint32_t)block[i + 1] << 8) |
+                     (((uint32_t)block[i + 2] & 0x7f) << 16);
+    if (value < kPrime) {
+      out->c[(*done)++] = value;
+    }
+  }
+}
+
+// FIPS 204, Algorithm 30 (`RejNTTPoly`).
+//
+// Rejection samples a Keccak stream to get uniformly distributed elements. This
+// is used for matrix expansion and only operates on public inputs.
+inline void scalar_from_keccak_vartime(scalar *out,
+                                       BORINGSSL_keccak_st *keccak_ctx) {
+  assert(keccak_ctx->squeeze_offset == 0);
+  assert(keccak_ctx->rate_bytes == 168);
   static_assert(168 % 3 == 0, "block and coefficient boundaries do not align");
 
   int done = 0;
   while (done < kDegree) {
     uint8_t block[168];
-    BORINGSSL_keccak_squeeze(&keccak_ctx, block, sizeof(block));
-    for (size_t i = 0; i < sizeof(block) && done < kDegree; i += 3) {
-      // FIPS 204, Algorithm 14 (`CoeffFromThreeBytes`).
-      uint32_t value = (uint32_t)block[i] | ((uint32_t)block[i + 1] << 8) |
-                       (((uint32_t)block[i + 2] & 0x7f) << 16);
-      if (value < kPrime) {
-        out->c[done++] = value;
-      }
-    }
+    BORINGSSL_keccak_squeeze(keccak_ctx, block, sizeof(block));
+    scalar_from_keccak_block_vartime(out, &done, block);
   }
 }
+
+#if defined(HAVE_KECCAK_X2)
+inline void scalar_from_keccak_vartime_x2(scalar *out[2],
+                                          BORINGSSL_keccak_st keccak_ctx[2]) {
+  assert(keccak_ctx[0].squeeze_offset == 0);
+  assert(keccak_ctx[0].rate_bytes == 168);
+  assert(keccak_ctx[1].squeeze_offset == 0);
+  assert(keccak_ctx[1].rate_bytes == 168);
+  static_assert(168 % 3 == 0, "block and coefficient boundaries do not align");
+
+  int done[2] = {0, 0};
+  while (done[0] < kDegree || done[1] < kDegree) {
+    uint8_t block[2][168];
+    uint8_t *blocks[] = {block[0], block[1]};
+    BORINGSSL_keccak_squeeze_x2(keccak_ctx, blocks, sizeof(block[0]));
+    scalar_from_keccak_block_vartime(out[0], &done[0], block[0]);
+    scalar_from_keccak_block_vartime(out[1], &done[1], block[1]);
+  }
+}
+#endif
+
+#if defined(HAVE_KECCAK_X4)
+inline void scalar_from_keccak_vartime_x4(scalar *out[4],
+                                          BORINGSSL_keccak_st keccak_ctx[]) {
+  for (int i = 0; i < 4; i++) {
+    assert(keccak_ctx[i].squeeze_offset == 0);
+    assert(keccak_ctx[i].rate_bytes == 168);
+  }
+  static_assert(168 % 3 == 0, "block and coefficient boundaries do not align");
+
+  int done[4] = {0, 0, 0, 0};
+  while (done[0] < kDegree || done[1] < kDegree || done[2] < kDegree ||
+         done[3] < kDegree) {
+    uint8_t block[4][168];
+    uint8_t *blocks[] = {block[0], block[1], block[2], block[3]};
+    BORINGSSL_keccak_squeeze_x4(keccak_ctx, blocks, sizeof(block[0]));
+    scalar_from_keccak_block_vartime(out[0], &done[0], block[0]);
+    scalar_from_keccak_block_vartime(out[1], &done[1], block[1]);
+    scalar_from_keccak_block_vartime(out[2], &done[2], block[2]);
+    scalar_from_keccak_block_vartime(out[3], &done[3], block[3]);
+  }
+}
+#endif
 
 template <int ETA>
 inline bool coefficient_from_nibble(uint32_t nibble, uint32_t *result);
 
 template <>
 inline bool coefficient_from_nibble<4>(uint32_t nibble, uint32_t *result) {
-  if (constant_time_declassify_int(nibble < 9)) {
-    // Knowing bounds on |nibble| seems to tempt some versions of Clang to emit
-    // a branch, if we don't have a barrier in |mod_sub|.
-    *result = mod_sub(4, value_barrier_u32(nibble));
-    return true;
-  }
-  return false;
+  // Knowing bounds on `nibble` seems to tempt some versions of Clang to emit
+  // a branch, if we don't have a barrier in `mod_sub`.
+  *result = mod_sub(4, value_barrier_u32(nibble));
+  return constant_time_declassify_int(nibble < 9);
 }
 
 template <>
 inline bool coefficient_from_nibble<2>(uint32_t nibble, uint32_t *result) {
-  if (constant_time_declassify_int(nibble < 15)) {
-    // Knowing bounds on |nibble| seems to tempt some versions of Clang to emit
-    // a branch, if we don't have a barrier in |mod_sub|.
-    // Constant time "nibble % 5".
-    nibble = nibble - 5 * ((205 * nibble) >> 10);
-    *result = mod_sub(2, value_barrier_u32(nibble));
-    return true;
+  // Knowing bounds on `nibble` seems to tempt some versions of Clang to emit
+  // a branch, if we don't have a barrier in `mod_sub`.
+  // Constant time "nibble % 5".
+  uint32_t rem = nibble - 5 * ((205 * nibble) >> 10);
+  *result = mod_sub(2, value_barrier_u32(rem));
+  return constant_time_declassify_int(nibble < 15);
+}
+
+template <int ETA>
+inline void scalar_uniform_block(scalar *out, int *done,
+                                 const uint8_t block[136]) {
+  for (size_t i = 0; i < 136 && *done < kDegree; ++i) {
+    uint32_t t0 = block[i] & 0x0F;
+    uint32_t t1 = block[i] >> 4;
+    // FIPS 204, Algorithm 15 (`CoefFromHalfByte`). Although both the input
+    // and output here are secret, it is OK to leak when we rejected a byte.
+    // Individual bytes of the SHAKE-256 stream are (indistinguishable from)
+    // independent of each other and the original seed, so leaking information
+    // about the rejected bytes does not reveal the input or output.
+    *done += coefficient_from_nibble<ETA>(t0, &out->c[*done]);
+    if (*done < kDegree) {
+      *done += coefficient_from_nibble<ETA>(t1, &out->c[*done]);
+    }
   }
-  return false;
 }
 
 // FIPS 204, Algorithm 31 (`RejBoundedPoly`).
 template <int ETA>
-inline void scalar_uniform(scalar *out,
-                           const uint8_t derived_seed[kSigmaBytes + 2]) {
-  BORINGSSL_keccak_st keccak_ctx;
-  BORINGSSL_keccak_init(&keccak_ctx, boringssl_shake256);
-  BORINGSSL_keccak_absorb(&keccak_ctx, derived_seed, kSigmaBytes + 2);
-  assert(keccak_ctx.squeeze_offset == 0);
-  assert(keccak_ctx.rate_bytes == 136);
+inline void scalar_uniform(scalar *out, BORINGSSL_keccak_st *keccak_ctx) {
+  assert(keccak_ctx->squeeze_offset == 0);
+  assert(keccak_ctx->rate_bytes == 136);
 
   int done = 0;
   while (done < kDegree) {
     uint8_t block[136];
-    BORINGSSL_keccak_squeeze(&keccak_ctx, block, sizeof(block));
-    for (size_t i = 0; i < sizeof(block) && done < kDegree; ++i) {
-      uint32_t t0 = block[i] & 0x0F;
-      uint32_t t1 = block[i] >> 4;
-      // FIPS 204, Algorithm 15 (`CoefFromHalfByte`). Although both the input
-      // and output here are secret, it is OK to leak when we rejected a byte.
-      // Individual bytes of the SHAKE-256 stream are (indistinguishable from)
-      // independent of each other and the original seed, so leaking information
-      // about the rejected bytes does not reveal the input or output.
-      uint32_t v;
-      if (coefficient_from_nibble<ETA>(t0, &v)) {
-        out->c[done++] = v;
-      }
-      if (done < kDegree && coefficient_from_nibble<ETA>(t1, &v)) {
-        out->c[done++] = v;
-      }
-    }
+    BORINGSSL_keccak_squeeze(keccak_ctx, block, sizeof(block));
+    scalar_uniform_block<ETA>(out, &done, block);
   }
+}
+
+#if defined(HAVE_KECCAK_X2)
+template <int ETA>
+inline void scalar_uniform_x2(scalar *out[2],
+                              BORINGSSL_keccak_st keccak_ctx[2]) {
+  assert(keccak_ctx[0].squeeze_offset == 0);
+  assert(keccak_ctx[0].rate_bytes == 136);
+  assert(keccak_ctx[1].squeeze_offset == 0);
+  assert(keccak_ctx[1].rate_bytes == 136);
+
+  int done[2] = {0, 0};
+  while (done[0] < kDegree || done[1] < kDegree) {
+    uint8_t block[2][136];
+    uint8_t *blocks[] = {block[0], block[1]};
+    BORINGSSL_keccak_squeeze_x2(keccak_ctx, blocks, sizeof(block[0]));
+    scalar_uniform_block<ETA>(out[0], &done[0], block[0]);
+    scalar_uniform_block<ETA>(out[1], &done[1], block[1]);
+  }
+}
+#endif
+
+#if defined(HAVE_KECCAK_X4)
+template <int ETA>
+inline void scalar_uniform_x4(scalar *out[4],
+                              BORINGSSL_keccak_st keccak_ctx[]) {
+  for (int i = 0; i < 4; i++) {
+    assert(keccak_ctx[i].squeeze_offset == 0);
+    assert(keccak_ctx[i].rate_bytes == 136);
+  }
+
+  int done[4] = {0, 0, 0, 0};
+  while (done[0] < kDegree || done[1] < kDegree || done[2] < kDegree ||
+         done[3] < kDegree) {
+    uint8_t block[4][136];
+    uint8_t *blocks[] = {block[0], block[1], block[2], block[3]};
+    BORINGSSL_keccak_squeeze_x4(keccak_ctx, blocks, sizeof(block[0]));
+    scalar_uniform_block<ETA>(out[0], &done[0], block[0]);
+    scalar_uniform_block<ETA>(out[1], &done[1], block[1]);
+    scalar_uniform_block<ETA>(out[2], &done[2], block[2]);
+    scalar_uniform_block<ETA>(out[3], &done[3], block[3]);
+  }
+}
+#endif
+
+// Initializes `ctx` to output the bytes that `ExpandMask` decodes into the
+// scalar at position `index`.
+inline void sample_mask_keccak_init(struct BORINGSSL_keccak_st *ctx,
+                                    const uint8_t rho_prime[kRhoPrimeBytes],
+                                    size_t index) {
+  BORINGSSL_keccak_init(ctx, boringssl_shake256);
+  BORINGSSL_keccak_absorb(ctx, rho_prime, kRhoPrimeBytes);
+  uint8_t index_buf[2];
+  index_buf[0] = static_cast<uint8_t>(index);
+  index_buf[1] = static_cast<uint8_t>(index >> 8);
+  BORINGSSL_keccak_absorb(ctx, index_buf, 2);
 }
 
 // FIPS 204, Algorithm 34 (`ExpandMask`), but just a single step.
 template <int K>
 inline void scalar_sample_mask(scalar *out,
-                               const uint8_t derived_seed[kRhoPrimeBytes + 2]) {
+                               const uint8_t rho_prime[kRhoPrimeBytes],
+                               size_t index) {
   uint8_t buf[scalar_le_gamma1_bytes<K>()];
-  BORINGSSL_keccak(buf, sizeof(buf), derived_seed, kRhoPrimeBytes + 2,
-                   boringssl_shake256);
-
-  scalar_decode_signed(out, buf, gamma1_bits<K>() + 1, gamma1<K>());
+  struct BORINGSSL_keccak_st ctx;
+  sample_mask_keccak_init(&ctx, rho_prime, index);
+  BORINGSSL_keccak_squeeze(&ctx, buf, sizeof(buf));
+  scalar_decode_signed<gamma1_bits<K>() + 1, gamma1<K>()>(out, buf);
 }
+
+#if defined(HAVE_KECCAK_X2)
+// Performs `scalar_sample_mask` for `index` and `index + 1` in parallel.
+template <int K>
+inline void scalar_sample_mask_x2(scalar *out[2],
+                                  const uint8_t rho_prime[kRhoPrimeBytes],
+                                  size_t index) {
+  BORINGSSL_keccak_st keccak_ctx[2];
+  for (int k = 0; k < 2; k++) {
+    sample_mask_keccak_init(&keccak_ctx[k], rho_prime, index + k);
+  }
+  uint8_t buf[2][scalar_le_gamma1_bytes<K>()];
+  uint8_t *bufs[] = {buf[0], buf[1]};
+  BORINGSSL_keccak_squeeze_x2(keccak_ctx, bufs, sizeof(buf[0]));
+  for (int k = 0; k < 2; k++) {
+    scalar_decode_signed<gamma1_bits<K>() + 1, gamma1<K>()>(out[k], buf[k]);
+  }
+}
+#endif
+
+#if defined(HAVE_KECCAK_X4)
+// Performs `scalar_sample_mask` for `index` through `index + 3` in parallel.
+template <int K>
+inline void scalar_sample_mask_x4(scalar *out[4],
+                                  const uint8_t rho_prime[kRhoPrimeBytes],
+                                  size_t index) {
+  BORINGSSL_keccak_st keccak_ctx[4];
+  for (int k = 0; k < 4; k++) {
+    sample_mask_keccak_init(&keccak_ctx[k], rho_prime, index + k);
+  }
+  uint8_t buf[4][scalar_le_gamma1_bytes<K>()];
+  uint8_t *bufs[] = {buf[0], buf[1], buf[2], buf[3]};
+  BORINGSSL_keccak_squeeze_x4(keccak_ctx, bufs, sizeof(buf[0]));
+  for (int k = 0; k < 4; k++) {
+    scalar_decode_signed<gamma1_bits<K>() + 1, gamma1<K>()>(out[k], buf[k]);
+  }
+}
+#endif
 
 // FIPS 204, Algorithm 29 (`SampleInBall`).
 inline void scalar_sample_in_ball_vartime(scalar *out, const uint8_t *seed,
@@ -1278,22 +1476,145 @@ inline void scalar_sample_in_ball_vartime(scalar *out, const uint8_t *seed,
   }
 }
 
-// FIPS 204, Algorithm 32 (`ExpandA`).
+template <int K, int L>
+inline void matrix_expand_step(scalar *out, const uint8_t rho[kRhoBytes],
+                               int index) {
+  BORINGSSL_keccak_st keccak_ctx;
+  BORINGSSL_keccak_init(&keccak_ctx, boringssl_shake128);
+  BORINGSSL_keccak_absorb(&keccak_ctx, rho, kRhoBytes);
+  uint8_t index_buf[2];
+  index_buf[0] = static_cast<uint8_t>(index % L);
+  index_buf[1] = static_cast<uint8_t>(index / L);
+  BORINGSSL_keccak_absorb(&keccak_ctx, index_buf, 2);
+  scalar_from_keccak_vartime(out, &keccak_ctx);
+}
+
+#if defined(HAVE_KECCAK_X2)
+template <int K, int L>
+inline void matrix_expand_step_x2(matrix<K, L> *out,
+                                  const uint8_t rho[kRhoBytes], int index) {
+  BORINGSSL_keccak_st keccak_ctx[2];
+  BORINGSSL_keccak_init(&keccak_ctx[0], boringssl_shake128);
+  BORINGSSL_keccak_init(&keccak_ctx[1], boringssl_shake128);
+  BORINGSSL_keccak_absorb(&keccak_ctx[0], rho, kRhoBytes);
+  BORINGSSL_keccak_absorb(&keccak_ctx[1], rho, kRhoBytes);
+  uint8_t index_buf[2];
+  index_buf[0] = static_cast<uint8_t>(index % L);
+  index_buf[1] = static_cast<uint8_t>(index / L);
+  BORINGSSL_keccak_absorb(&keccak_ctx[0], index_buf, 2);
+  index_buf[0] = static_cast<uint8_t>((index + 1) % L);
+  index_buf[1] = static_cast<uint8_t>((index + 1) / L);
+  BORINGSSL_keccak_absorb(&keccak_ctx[1], index_buf, 2);
+
+  scalar *outs[] = {&out->v[index / L][index % L],
+                    &out->v[(index + 1) / L][(index + 1) % L]};
+  scalar_from_keccak_vartime_x2(outs, keccak_ctx);
+}
+#endif
+
+#if defined(HAVE_KECCAK_X4)
+template <int K, int L>
+inline void matrix_expand_step_x4(matrix<K, L> *out,
+                                  const uint8_t rho[kRhoBytes], int index) {
+  BORINGSSL_keccak_st keccak_ctx[4];
+  for (int k = 0; k < 4; k++) {
+    BORINGSSL_keccak_init(&keccak_ctx[k], boringssl_shake128);
+    BORINGSSL_keccak_absorb(&keccak_ctx[k], rho, kRhoBytes);
+    uint8_t index_buf[2];
+    index_buf[0] = static_cast<uint8_t>((index + k) % L);
+    index_buf[1] = static_cast<uint8_t>((index + k) / L);
+    BORINGSSL_keccak_absorb(&keccak_ctx[k], index_buf, 2);
+  }
+
+  scalar *outs[] = {&out->v[index / L][index % L],
+                    &out->v[(index + 1) / L][(index + 1) % L],
+                    &out->v[(index + 2) / L][(index + 2) % L],
+                    &out->v[(index + 3) / L][(index + 3) % L]};
+  scalar_from_keccak_vartime_x4(outs, keccak_ctx);
+}
+#endif
+
 template <int K, int L>
 inline void matrix_expand(matrix<K, L> *out, const uint8_t rho[kRhoBytes]) {
   static_assert(K <= 0x100, "K must fit in 8 bits");
   static_assert(L <= 0x100, "L must fit in 8 bits");
 
-  uint8_t derived_seed[kRhoBytes + 2];
-  OPENSSL_memcpy(derived_seed, rho, kRhoBytes);
-  for (int i = 0; i < K; i++) {
-    for (int j = 0; j < L; j++) {
-      derived_seed[kRhoBytes + 1] = (uint8_t)i;
-      derived_seed[kRhoBytes] = (uint8_t)j;
-      scalar_from_keccak_vartime(&out->v[i][j], derived_seed);
+  int index = 0;
+#if defined(HAVE_KECCAK_X4)
+  if (BORINGSSL_have_keccak_x4()) {
+    for (; index + 4 <= K * L; index += 4) {
+      matrix_expand_step_x4<K, L>(out, rho, index);
     }
   }
+#endif
+#if defined(HAVE_KECCAK_X2)
+  for (; index + 2 <= K * L; index += 2) {
+    matrix_expand_step_x2(out, rho, index);
+  }
+#endif
+
+  for (; index < K * L; index++) {
+    matrix_expand_step<K, L>(&out->v[index / L][index % L], rho, index);
+  }
 }
+
+template <int K>
+inline void vector_expand_short_step(scalar *out,
+                                     const uint8_t sigma[kSigmaBytes],
+                                     int index) {
+  BORINGSSL_keccak_st keccak_ctx;
+  BORINGSSL_keccak_init(&keccak_ctx, boringssl_shake256);
+  BORINGSSL_keccak_absorb(&keccak_ctx, sigma, kSigmaBytes);
+  uint8_t index_buf[2];
+  index_buf[0] = static_cast<uint8_t>(index);
+  index_buf[1] = 0;
+  BORINGSSL_keccak_absorb(&keccak_ctx, index_buf, 2);
+  scalar_uniform<eta<K>()>(out, &keccak_ctx);
+}
+
+#if defined(HAVE_KECCAK_X2)
+template <int K>
+inline void vector_expand_short_step_x2(scalar *out0, scalar *out1,
+                                        const uint8_t sigma[kSigmaBytes],
+                                        int index) {
+  BORINGSSL_keccak_st keccak_ctx[2];
+  BORINGSSL_keccak_init(&keccak_ctx[0], boringssl_shake256);
+  BORINGSSL_keccak_init(&keccak_ctx[1], boringssl_shake256);
+  BORINGSSL_keccak_absorb(&keccak_ctx[0], sigma, kSigmaBytes);
+  BORINGSSL_keccak_absorb(&keccak_ctx[1], sigma, kSigmaBytes);
+  uint8_t index_buf[2];
+  index_buf[0] = static_cast<uint8_t>(index);
+  index_buf[1] = 0;
+  BORINGSSL_keccak_absorb(&keccak_ctx[0], index_buf, 2);
+  index_buf[0] = static_cast<uint8_t>(index + 1);
+  index_buf[1] = 0;
+  BORINGSSL_keccak_absorb(&keccak_ctx[1], index_buf, 2);
+
+  scalar *outs[] = {out0, out1};
+  scalar_uniform_x2<eta<K>()>(outs, keccak_ctx);
+}
+#endif
+
+#if defined(HAVE_KECCAK_X4)
+template <int K>
+inline void vector_expand_short_step_x4(scalar *out0, scalar *out1,
+                                        scalar *out2, scalar *out3,
+                                        const uint8_t sigma[kSigmaBytes],
+                                        int index) {
+  BORINGSSL_keccak_st keccak_ctx[4];
+  for (int k = 0; k < 4; k++) {
+    BORINGSSL_keccak_init(&keccak_ctx[k], boringssl_shake256);
+    BORINGSSL_keccak_absorb(&keccak_ctx[k], sigma, kSigmaBytes);
+    uint8_t index_buf[2];
+    index_buf[0] = static_cast<uint8_t>(index + k);
+    index_buf[1] = 0;
+    BORINGSSL_keccak_absorb(&keccak_ctx[k], index_buf, 2);
+  }
+
+  scalar *outs[] = {out0, out1, out2, out3};
+  scalar_uniform_x4<eta<K>()>(outs, keccak_ctx);
+}
+#endif
 
 // FIPS 204, Algorithm 33 (`ExpandS`).
 template <int K, int L>
@@ -1303,34 +1624,64 @@ inline void vector_expand_short(vector<L> *s1, vector<K> *s2,
   static_assert(L <= 0x100, "L must fit in 8 bits");
   static_assert(K + L <= 0x100, "K+L must fit in 8 bits");
 
-  uint8_t derived_seed[kSigmaBytes + 2];
-  OPENSSL_memcpy(derived_seed, sigma, kSigmaBytes);
-  derived_seed[kSigmaBytes] = 0;
-  derived_seed[kSigmaBytes + 1] = 0;
+  scalar *all_scalars[K + L];
   for (int i = 0; i < L; i++) {
-    scalar_uniform<eta<K>()>(&s1->v[i], derived_seed);
-    ++derived_seed[kSigmaBytes];
+    all_scalars[i] = &s1->v[i];
   }
   for (int i = 0; i < K; i++) {
-    scalar_uniform<eta<K>()>(&s2->v[i], derived_seed);
-    ++derived_seed[kSigmaBytes];
+    all_scalars[L + i] = &s2->v[i];
+  }
+
+  int index = 0;
+#if defined(HAVE_KECCAK_X4)
+  if (BORINGSSL_have_keccak_x4()) {
+    for (; index + 4 <= K + L; index += 4) {
+      vector_expand_short_step_x4<K>(all_scalars[index], all_scalars[index + 1],
+                                     all_scalars[index + 2],
+                                     all_scalars[index + 3], sigma, index);
+    }
+  }
+#endif
+#if defined(HAVE_KECCAK_X2)
+  for (; index + 2 <= K + L; index += 2) {
+    vector_expand_short_step_x2<K>(all_scalars[index], all_scalars[index + 1],
+                                   sigma, index);
+  }
+#endif
+
+  for (; index < K + L; index++) {
+    vector_expand_short_step<K>(all_scalars[index], sigma, index);
   }
 }
 
 // FIPS 204, Algorithm 34 (`ExpandMask`).
 template <int K, int L>
 inline void vector_expand_mask(vector<L> *out,
-                               const uint8_t seed[kRhoPrimeBytes],
+                               const uint8_t rho_prime[kRhoPrimeBytes],
                                size_t kappa) {
   assert(kappa + L <= 0x10000);
 
-  uint8_t derived_seed[kRhoPrimeBytes + 2];
-  OPENSSL_memcpy(derived_seed, seed, kRhoPrimeBytes);
-  for (int i = 0; i < L; i++) {
-    size_t index = kappa + i;
-    derived_seed[kRhoPrimeBytes] = index & 0xFF;
-    derived_seed[kRhoPrimeBytes + 1] = (index >> 8) & 0xFF;
-    scalar_sample_mask<K>(&out->v[i], derived_seed);
+  // Each scalar is sampled independently, so use the parallel Keccak
+  // implementations where possible.
+  int i = 0;
+#if defined(HAVE_KECCAK_X4)
+  if (BORINGSSL_have_keccak_x4()) {
+    for (; i + 4 <= L; i += 4) {
+      scalar *outs[] = {&out->v[i], &out->v[i + 1], &out->v[i + 2],
+                        &out->v[i + 3]};
+      scalar_sample_mask_x4<K>(outs, rho_prime, kappa + i);
+    }
+  }
+#endif
+#if defined(HAVE_KECCAK_X2)
+  for (; i + 2 <= L; i += 2) {
+    scalar *outs[] = {&out->v[i], &out->v[i + 1]};
+    scalar_sample_mask_x2<K>(outs, rho_prime, kappa + i);
+  }
+#endif
+
+  for (; i < L; i++) {
+    scalar_sample_mask<K>(&out->v[i], rho_prime, kappa + i);
   }
 }
 
@@ -1338,54 +1689,60 @@ inline void vector_expand_mask(vector<L> *out,
 
 // FIPS 204, Algorithm 16 (`SimpleBitPack`).
 //
-// Encodes an entire vector into 32*K*|bits| bytes. Note that since 256
+// Encodes an entire vector into 32*K*`bits` bytes. Note that since 256
 // (kDegree) is divisible by 8, the individual vector entries will always fill a
 // whole number of bytes, so we do not need to worry about bit packing here.
-template <int K>
-inline void vector_encode(uint8_t *out, const vector<K> *a, int bits) {
-  if (bits == 4) {
-    for (int i = 0; i < K; i++) {
-      scalar_encode_4(out + i * bits * kDegree / 8, &a->v[i]);
-    }
-  } else if (bits == 6) {
-    for (int i = 0; i < K; i++) {
-      scalar_encode_6(out + i * bits * kDegree / 8, &a->v[i]);
-    }
-  } else {
-    assert(bits == 10);
-    for (int i = 0; i < K; i++) {
-      scalar_encode_10(out + i * bits * kDegree / 8, &a->v[i]);
-    }
+template <int bits, int K>
+inline void vector_encode(uint8_t *out, const vector<K> *a) {
+  for (int i = 0; i < K; i++) {
+    scalar_encode<bits>(out + i * bits * kDegree / 8, &a->v[i]);
   }
 }
 
 // FIPS 204, Algorithm 18 (`SimpleBitUnpack`).
-template <int K>
-inline void vector_decode_10(vector<K> *out, const uint8_t *in) {
+template <int bits, int K>
+inline void vector_decode(vector<K> *out, const uint8_t *in) {
   for (int i = 0; i < K; i++) {
-    scalar_decode_10(&out->v[i], in + i * 10 * kDegree / 8);
+    scalar_decode<bits>(&out->v[i], in + i * bits * kDegree / 8);
   }
 }
 
 // FIPS 204, Algorithm 17 (`BitPack`).
 //
-// Encodes an entire vector into 32*L*|bits| bytes. Note that since 256
+// Encodes an entire vector into 32*L*`bits` bytes. Note that since 256
 // (kDegree) is divisible by 8, the individual vector entries will always fill a
 // whole number of bytes, so we do not need to worry about bit packing here.
-template <int X>
-inline void vector_encode_signed(uint8_t *out, const vector<X> *a, int bits,
-                                 uint32_t max) {
+template <int bits, uint32_t max, int X>
+inline void vector_encode_signed(uint8_t *out, const vector<X> *a) {
   for (int i = 0; i < X; i++) {
-    scalar_encode_signed(out + i * bits * kDegree / 8, &a->v[i], bits, max);
+    scalar_encode_signed<bits, max>(out + i * bits * kDegree / 8, &a->v[i]);
   }
 }
 
-template <int X>
-inline int vector_decode_signed(vector<X> *out, const uint8_t *in, int bits,
-                                uint32_t max) {
+// `vector_encode_signed_ntt` behaves like `vector_encode_signed` but takes its
+// input in NTT form. This is only used by the testing-only `skEncode` and
+// `skDecode` functions and is not performance-sensitive.
+template <int bits, uint32_t max, int X>
+inline void vector_encode_signed_ntt(uint8_t *out, const vector<X> *a_ntt) {
+  vector<X> a = *a_ntt;
+  vector_inverse_ntt_montgomery(&a);
+  // `vector_inverse_ntt_montgomery` adds an extra factor of R, which we must
+  // cancel with a Montgomery reduction.
   for (int i = 0; i < X; i++) {
-    if (!scalar_decode_signed(&out->v[i], in + i * bits * kDegree / 8, bits,
-                              max)) {
+    for (int j = 0; j < kDegree; j++) {
+      a.v[i].c[j] = reduce_montgomery(a.v[i].c[j]);
+    }
+  }
+
+  vector_encode_signed<bits, max>(out, &a);
+}
+
+// FIPS 204, Algorithm 19 (`BitUnpack`).
+template <int bits, uint32_t max, int X>
+inline int vector_decode_signed(vector<X> *out, const uint8_t *in) {
+  for (int i = 0; i < X; i++) {
+    if (!scalar_decode_signed<bits, max>(&out->v[i],
+                                         in + i * bits * kDegree / 8)) {
       return 0;
     }
   }
@@ -1395,7 +1752,7 @@ inline int vector_decode_signed(vector<X> *out, const uint8_t *in, int bits,
 // FIPS 204, Algorithm 28 (`w1Encode`).
 template <int K>
 inline void w1_encode(uint8_t out[w1_bytes<K>()], const vector<K> *w1) {
-  vector_encode(out, w1, w1_coeffs_bits<K>());
+  vector_encode<w1_coeffs_bits<K>()>(out, w1);
 }
 
 // FIPS 204, Algorithm 20 (`HintBitPack`).
@@ -1449,7 +1806,8 @@ inline int hint_bit_unpack(vector<K> *h, const uint8_t in[omega<K>() + K]) {
 template <int K>
 struct public_key {
   uint8_t rho[kRhoBytes];
-  vector<K> t1;
+  // Stored as NTT(2^13 * t1).
+  vector<K> t1_ntt;
   // Pre-cached value(s).
   uint8_t public_key_hash[kTrBytes];
 };
@@ -1458,9 +1816,9 @@ template <int K, int L>
 struct private_key {
   public_key<K> pub;
   uint8_t k[kKBytes];
-  vector<L> s1;
-  vector<K> s2;
-  vector<K> t0;
+  vector<L> s1_ntt;
+  vector<K> s2_ntt;
+  vector<K> t0_ntt;
 };
 
 template <int K, int L>
@@ -1481,7 +1839,19 @@ inline int mldsa_marshal_public_key(CBB *out, const public_key<K> *pub) {
   if (!CBB_add_space(out, &vectork_output, 320 * K)) {
     return 0;
   }
-  vector_encode(vectork_output, &pub->t1, 10);
+  // Undo NTT one scalar at a time to bound stack usage.
+  for (int i = 0; i < K; i++) {
+    scalar t1 = pub->t1_ntt.v[i];
+    scalar_inverse_ntt_montgomery(&t1);
+    // `scalar_inverse_ntt_montgomery` adds an extra factor of R, which we must
+    // cancel with a Montgomery reduction, then undo the 2^13 scaling.
+    for (int j = 0; j < kDegree; j++) {
+      uint32_t c = reduce_montgomery(t1.c[j]);
+      declassify_assert((c & ((1u << kDroppedBits) - 1)) == 0);
+      t1.c[j] = c >> kDroppedBits;
+    }
+    scalar_encode<10>(vectork_output + i * 320, &t1);
+  }
 
   return 1;
 }
@@ -1499,7 +1869,9 @@ inline int mldsa_parse_public_key(public_key<K> *pub, CBS *in) {
   if (!CBS_get_bytes(in, &t1_bytes, 320 * K) || CBS_len(in) != 0) {
     return 0;
   }
-  vector_decode_10(&pub->t1, CBS_data(&t1_bytes));
+  vector_decode<10>(&pub->t1_ntt, CBS_data(&t1_bytes));
+  vector_scale_power2_round(&pub->t1_ntt);
+  vector_ntt(&pub->t1_ntt);
 
   // Compute pre-cached values.
   BORINGSSL_keccak(pub->public_key_hash, sizeof(pub->public_key_hash),
@@ -1524,21 +1896,21 @@ inline int mldsa_marshal_private_key(CBB *out, const private_key<K, L> *priv) {
   if (!CBB_add_space(out, &vectorl_output, scalar_bytes * L)) {
     return 0;
   }
-  vector_encode_signed(vectorl_output, &priv->s1, plus_minus_eta_bitlen<K>(),
-                       eta<K>());
+  vector_encode_signed_ntt<plus_minus_eta_bitlen<K>(), eta<K>()>(vectorl_output,
+                                                                 &priv->s1_ntt);
 
   uint8_t *s2_output;
   if (!CBB_add_space(out, &s2_output, scalar_bytes * K)) {
     return 0;
   }
-  vector_encode_signed(s2_output, &priv->s2, plus_minus_eta_bitlen<K>(),
-                       eta<K>());
+  vector_encode_signed_ntt<plus_minus_eta_bitlen<K>(), eta<K>()>(s2_output,
+                                                                 &priv->s2_ntt);
 
   uint8_t *t0_output;
   if (!CBB_add_space(out, &t0_output, 416 * K)) {
     return 0;
   }
-  vector_encode_signed(t0_output, &priv->t0, 13, 1 << 12);
+  vector_encode_signed_ntt<13, (1 << 12)>(t0_output, &priv->t0_ntt);
 
   return 1;
 }
@@ -1554,18 +1926,17 @@ inline int mldsa_parse_private_key(private_key<K, L> *priv, CBS *in) {
       !CBS_copy_bytes(in, priv->k, sizeof(priv->k)) ||
       !CBS_get_bytes(in, &public_key_hash, kTrBytes) ||
       !CBS_get_bytes(in, &s1_bytes, scalar_bytes * L) ||
-      !vector_decode_signed(&priv->s1, CBS_data(&s1_bytes),
-                            plus_minus_eta_bitlen<K>(), eta<K>()) ||
+      !vector_decode_signed<plus_minus_eta_bitlen<K>(), eta<K>()>(
+          &priv->s1_ntt, CBS_data(&s1_bytes)) ||
       !CBS_get_bytes(in, &s2_bytes, scalar_bytes * K) ||
-      !vector_decode_signed(&priv->s2, CBS_data(&s2_bytes),
-                            plus_minus_eta_bitlen<K>(), eta<K>()) ||
-      !CBS_get_bytes(in, &t0_bytes, 416 * K) ||
-      // Note: Decoding 13 bits into (-2^12, 2^12] cannot fail.
-      !vector_decode_signed(&priv->t0, CBS_data(&t0_bytes), 13, 1 << 12)) {
+      !vector_decode_signed<plus_minus_eta_bitlen<K>(), eta<K>()>(
+          &priv->s2_ntt, CBS_data(&s2_bytes)) ||
+      !CBS_get_bytes(in, &t0_bytes, 416 * K)) {
     return 0;
   }
 
-  // Compute `t1`, which is not in the `skDecode` input.
+  // Compute `t1`, which is not in the `skDecode` input. This also computes
+  // `t0_ntt` and converts `s1_ntt` and `s2_ntt` to NTT form.
   uint8_t unused[public_key_bytes<K>()];
   if (!mldsa_finish_keygen(unused, priv)) {
     return 0;
@@ -1574,10 +1945,11 @@ inline int mldsa_parse_private_key(private_key<K, L> *priv, CBS *in) {
   // As a side effect of computing `t1`, we also compute `t0` and
   // `public_key_hash`. Check they match the received bytes.
   uint8_t t0_computed[416 * K];
-  vector_encode_signed(t0_computed, &priv->t0, 13, 1 << 12);
+  vector_encode_signed_ntt<13, (1 << 12)>(t0_computed, &priv->t0_ntt);
   if (!CBS_mem_equal(&public_key_hash, priv->pub.public_key_hash,
                      sizeof(priv->pub.public_key_hash)) ||
-      !CBS_mem_equal(&t0_bytes, t0_computed, sizeof(t0_computed))) {
+      constant_time_declassify_int(CRYPTO_memcmp(
+          CBS_data(&t0_bytes), t0_computed, sizeof(t0_computed))) != 0) {
     return 0;
   }
 
@@ -1595,8 +1967,8 @@ inline int mldsa_marshal_signature(CBB *out, const signature<K, L> *sign) {
   if (!CBB_add_space(out, &vectorl_output, scalar_le_gamma1_bytes<K>() * L)) {
     return 0;
   }
-  vector_encode_signed(vectorl_output, &sign->z, gamma1_bits<K>() + 1,
-                       gamma1<K>());
+  vector_encode_signed<gamma1_bits<K>() + 1, gamma1<K>()>(vectorl_output,
+                                                          &sign->z);
 
   uint8_t *hint_output;
   if (!CBB_add_space(out, &hint_output, omega<K>() + K)) {
@@ -1615,8 +1987,8 @@ inline int mldsa_parse_signature(signature<K, L> *sign, CBS *in) {
   if (!CBS_copy_bytes(in, sign->c_tilde, sizeof(sign->c_tilde)) ||
       !CBS_get_bytes(in, &z_bytes, scalar_le_gamma1_bytes<K>() * L) ||
       // Note: Decoding b+1 bits into (-2^b, 2^b] cannot fail.
-      !vector_decode_signed(&sign->z, CBS_data(&z_bytes), gamma1_bits<K>() + 1,
-                            gamma1<K>()) ||
+      !vector_decode_signed<gamma1_bits<K>() + 1, gamma1<K>()>(
+          &sign->z, CBS_data(&z_bytes)) ||
       !CBS_get_bytes(in, &hint_bytes, omega<K>() + K) ||
       !hint_bit_unpack(&sign->h, CBS_data(&hint_bytes))) {
     return 0;
@@ -1627,6 +1999,9 @@ inline int mldsa_parse_signature(signature<K, L> *sign, CBS *in) {
 
 // FIPS 204, Algorithm 6 (`ML-DSA.KeyGen_internal`), steps 3 and 5–11.
 // Returns 1 on success and 0 on failure.
+//
+// On input, `priv->s1_ntt` and `priv->s2_ntt` are not yet in NTT form. They are
+// converted to NTT form by this function.
 template <int K, int L>
 inline int mldsa_finish_keygen(
     uint8_t out_encoded_public_key[public_key_bytes<K>()],
@@ -1636,7 +2011,6 @@ inline int mldsa_finish_keygen(
   struct Values {
     enum { kAllowUniquePtr = true };
     matrix<K, L> a_ntt;
-    vector<L> s1_ntt;
     vector<K> t;
   };
   auto values = MakeUnique<Values>();
@@ -1647,26 +2021,35 @@ inline int mldsa_finish_keygen(
   // Step 3.
   matrix_expand(&values->a_ntt, priv->pub.rho);
 
-  // Step 5.
-  OPENSSL_memcpy(&values->s1_ntt, &priv->s1, sizeof(values->s1_ntt));
-  vector_ntt(&values->s1_ntt);
+  // Step 5. Note that, on input, `s1_ntt` and `s2_ntt` are not yet in NTT form,
+  // but this function is responsible for converting them to NTT.
+  vector_ntt(&priv->s1_ntt);
+  matrix_mult_montgomery(&values->t, &values->a_ntt, &priv->s1_ntt);
+  vector_inverse_ntt_montgomery(&values->t);
+  vector_add(&values->t, &values->t, &priv->s2_ntt);
+  vector_ntt(&priv->s2_ntt);
 
-  matrix_mult(&values->t, &values->a_ntt, &values->s1_ntt);
-  vector_inverse_ntt(&values->t);
-  vector_add(&values->t, &values->t, &priv->s2);
-
-  // Step 6-7.
-  vector_power2_round(&priv->pub.t1, &priv->t0, &values->t);
+  // Step 6-7. We store t0 and 2^13 * t1 in NTT form.
+  vector_power2_round(&priv->pub.t1_ntt, &priv->t0_ntt, &values->t);
+  vector_ntt(&priv->t0_ntt);
   // t1 is public.
-  CONSTTIME_DECLASSIFY(&priv->pub.t1, sizeof(priv->pub.t1));
+  CONSTTIME_DECLASSIFY(&priv->pub.t1_ntt, sizeof(priv->pub.t1_ntt));
 
-  // Step 8.
+  // Step 8. Encode the public key before converting `t1_ntt` to NTT form so
+  // keygen can avoid using `mldsa_marshal_public_key` (which must ordinarily
+  // invert the NTT to recover t1).
   CBB cbb;
   CBB_init_fixed(&cbb, out_encoded_public_key, public_key_bytes<K>());
-  if (!mldsa_marshal_public_key(&cbb, &priv->pub)) {
+  uint8_t *vectork_output;
+  if (!CBB_add_bytes(&cbb, priv->pub.rho, sizeof(priv->pub.rho)) ||
+      !CBB_add_space(&cbb, &vectork_output, 320 * K)) {
     return 0;
   }
+  vector_encode<10>(vectork_output, &priv->pub.t1_ntt);
   assert(CBB_len(&cbb) == public_key_bytes<K>());
+
+  vector_scale_power2_round(&priv->pub.t1_ntt);
+  vector_ntt(&priv->pub.t1_ntt);
 
   // Step 9-11.
   BORINGSSL_keccak(priv->pub.public_key_hash, sizeof(priv->pub.public_key_hash),
@@ -1698,8 +2081,9 @@ inline int mldsa_generate_key_external_entropy_no_self_test(
   CONSTTIME_DECLASSIFY(rho, kRhoBytes);
   OPENSSL_memcpy(priv->pub.rho, rho, sizeof(priv->pub.rho));
   OPENSSL_memcpy(priv->k, k, sizeof(priv->k));
-  // Step 4. This is independent of A (step 3) and can be done first.
-  vector_expand_short(&priv->s1, &priv->s2, sigma);
+  // Steps 4. This is independent of A (step 3) and can be done first.
+  // `mldsa_finish_keygen` will convert `s1_ntt` and `s2_ntt` into NTT from.
+  vector_expand_short(&priv->s1_ntt, &priv->s2_ntt, sigma);
   // Steps 3 and 5-11.
   return mldsa_finish_keygen(out_encoded_public_key, priv);
 }
@@ -1719,25 +2103,15 @@ template <int K, int L>
 inline int mldsa_sign_mu_no_self_test(
     uint8_t out_encoded_signature[signature_bytes<K>()],
     const private_key<K, L> *priv, const uint8_t mu[kMuBytes],
-    const uint8_t randomizer[BCM_MLDSA_SIGNATURE_RANDOMIZER_BYTES]) {
-  uint8_t rho_prime[kRhoPrimeBytes];
-  BORINGSSL_keccak_st keccak_ctx;
-  BORINGSSL_keccak_init(&keccak_ctx, boringssl_shake256);
-  BORINGSSL_keccak_absorb(&keccak_ctx, priv->k, sizeof(priv->k));
-  BORINGSSL_keccak_absorb(&keccak_ctx, randomizer,
-                          BCM_MLDSA_SIGNATURE_RANDOMIZER_BYTES);
-  BORINGSSL_keccak_absorb(&keccak_ctx, mu, kMuBytes);
-  BORINGSSL_keccak_squeeze(&keccak_ctx, rho_prime, kRhoPrimeBytes);
-
+    const uint8_t randomizer[BCM_MLDSA_SIGNATURE_RANDOMIZER_BYTES],
+    const matrix<K, L> *precomp_a = nullptr) {
   // Intermediate values, allocated on the heap to allow use when there is a
   // limited amount of stack.
   struct Values {
     enum { kAllowUniquePtr = true };
+    Values() {}
+
     signature<K, L> sign;
-    vector<L> s1_ntt;
-    vector<K> s2_ntt;
-    vector<K> t0_ntt;
-    matrix<K, L> a_ntt;
     vector<L> y;
     vector<K> w;
     vector<K> w1;
@@ -1748,16 +2122,25 @@ inline int mldsa_sign_mu_no_self_test(
   if (values == nullptr) {
     return 0;
   }
-  OPENSSL_memcpy(&values->s1_ntt, &priv->s1, sizeof(values->s1_ntt));
-  vector_ntt(&values->s1_ntt);
 
-  OPENSSL_memcpy(&values->s2_ntt, &priv->s2, sizeof(values->s2_ntt));
-  vector_ntt(&values->s2_ntt);
+  UniquePtr<matrix<K, L>> expanded_a;
+  if (precomp_a == nullptr) {
+    expanded_a = MakeUnique<matrix<K, L>>();
+    if (expanded_a == nullptr) {
+      return 0;
+    }
+    matrix_expand(expanded_a.get(), priv->pub.rho);
+    precomp_a = expanded_a.get();
+  }
 
-  OPENSSL_memcpy(&values->t0_ntt, &priv->t0, sizeof(values->t0_ntt));
-  vector_ntt(&values->t0_ntt);
-
-  matrix_expand(&values->a_ntt, priv->pub.rho);
+  uint8_t rho_prime[kRhoPrimeBytes];
+  BORINGSSL_keccak_st keccak_ctx;
+  BORINGSSL_keccak_init(&keccak_ctx, boringssl_shake256);
+  BORINGSSL_keccak_absorb(&keccak_ctx, priv->k, sizeof(priv->k));
+  BORINGSSL_keccak_absorb(&keccak_ctx, randomizer,
+                          BCM_MLDSA_SIGNATURE_RANDOMIZER_BYTES);
+  BORINGSSL_keccak_absorb(&keccak_ctx, mu, kMuBytes);
+  BORINGSSL_keccak_squeeze(&keccak_ctx, rho_prime, kRhoPrimeBytes);
 
   // kappa must not exceed 2**16/L = 13107. But the probability of it
   // exceeding even 1000 iterations is vanishingly small.
@@ -1768,8 +2151,8 @@ inline int mldsa_sign_mu_no_self_test(
     OPENSSL_memcpy(y_ntt, &values->y, sizeof(*y_ntt));
     vector_ntt(y_ntt);
 
-    matrix_mult(&values->w, &values->a_ntt, y_ntt);
-    vector_inverse_ntt(&values->w);
+    matrix_mult_montgomery(&values->w, precomp_a, y_ntt);
+    vector_inverse_ntt_montgomery(&values->w);
 
     vector_high_bits(&values->w1, &values->w);
     uint8_t w1_encoded[w1_bytes<K>()];
@@ -1786,10 +2169,10 @@ inline int mldsa_sign_mu_no_self_test(
                                   sizeof(values->sign.c_tilde), tau<K>());
     scalar_ntt(&c_ntt);
 
-    vector_mult_scalar(&values->cs1, &values->s1_ntt, &c_ntt);
-    vector_inverse_ntt(&values->cs1);
-    vector_mult_scalar(&values->cs2, &values->s2_ntt, &c_ntt);
-    vector_inverse_ntt(&values->cs2);
+    vector_mult_scalar_montgomery(&values->cs1, &priv->s1_ntt, &c_ntt);
+    vector_inverse_ntt_montgomery(&values->cs1);
+    vector_mult_scalar_montgomery(&values->cs2, &priv->s2_ntt, &c_ntt);
+    vector_inverse_ntt_montgomery(&values->cs2);
 
     vector_add(&values->sign.z, &values->y, &values->cs1);
 
@@ -1804,13 +2187,13 @@ inline int mldsa_sign_mu_no_self_test(
     // https://pq-crystals.org/dilithium/data/dilithium-specification-round3.pdf
     // describes this leak as OK. Note we leak less than what is described by
     // the paper; we do not reveal which coefficient violated the bound, and
-    // we hide which of the |z_max| or |r0_max| bound failed. See also
+    // we hide which of the `z` or `r0` bound failed. See also
     // https://boringssl-review.googlesource.com/c/boringssl/+/67747/comment/2bbab0fa_d241d35a/
-    uint32_t z_max = vector_max(&values->sign.z);
-    uint32_t r0_max = vector_max_signed(r0);
-    if (constant_time_declassify_w(
-            constant_time_ge_w(z_max, gamma1<K>() - beta<K>()) |
-            constant_time_ge_w(r0_max, gamma2<K>() - beta<K>()))) {
+    crypto_word_t z_bad =
+        vector_exceeds_norm(&values->sign.z, gamma1<K>() - beta<K>());
+    crypto_word_t r0_bad =
+        vector_exceeds_norm_signed(r0, gamma2<K>() - beta<K>());
+    if (constant_time_declassify_w(z_bad | r0_bad)) {
 #if defined(BORINGSSL_FIPS_BREAK_TESTS)
       // In order to show that our self-tests trigger both restart cases in
       // this loop, printf-logging is added when built in break-test mode.
@@ -1820,14 +2203,14 @@ inline int mldsa_sign_mu_no_self_test(
     }
 
     vector<K> *ct0 = &values->w1;
-    vector_mult_scalar(ct0, &values->t0_ntt, &c_ntt);
-    vector_inverse_ntt(ct0);
+    vector_mult_scalar_montgomery(ct0, &priv->t0_ntt, &c_ntt);
+    vector_inverse_ntt_montgomery(ct0);
     vector_make_hint(&values->sign.h, ct0, &values->cs2, &values->w);
 
     // See above.
-    uint32_t ct0_max = vector_max(ct0);
+    crypto_word_t ct0_bad = vector_exceeds_norm(ct0, gamma2<K>());
     size_t h_ones = vector_count_ones(&values->sign.h);
-    if (constant_time_declassify_w(constant_time_ge_w(ct0_max, gamma2<K>()) |
+    if (constant_time_declassify_w(ct0_bad |
                                    constant_time_lt_w(omega<K>(), h_ones))) {
 #if defined(BORINGSSL_FIPS_BREAK_TESTS)
       // In order to show that our self-tests trigger both restart cases in
@@ -1873,7 +2256,8 @@ inline int mldsa_sign_internal_no_self_test(
     const private_key<K, L> *priv, const uint8_t *msg, size_t msg_len,
     const uint8_t *context_prefix, size_t context_prefix_len,
     const uint8_t *context, size_t context_len,
-    const uint8_t randomizer[BCM_MLDSA_SIGNATURE_RANDOMIZER_BYTES]) {
+    const uint8_t randomizer[BCM_MLDSA_SIGNATURE_RANDOMIZER_BYTES],
+    const matrix<K, L> *precomp_a = nullptr) {
   uint8_t mu[kMuBytes];
   BORINGSSL_keccak_st keccak_ctx;
   BORINGSSL_keccak_init(&keccak_ctx, boringssl_shake256);
@@ -1884,8 +2268,8 @@ inline int mldsa_sign_internal_no_self_test(
   BORINGSSL_keccak_absorb(&keccak_ctx, msg, msg_len);
   BORINGSSL_keccak_squeeze(&keccak_ctx, mu, kMuBytes);
 
-  return mldsa_sign_mu_no_self_test(out_encoded_signature, priv, mu,
-                                    randomizer);
+  return mldsa_sign_mu_no_self_test(out_encoded_signature, priv, mu, randomizer,
+                                    precomp_a);
 }
 
 // FIPS 204, Algorithm 7 (`ML-DSA.Sign_internal`). Returns 1 on success and 0
@@ -1896,11 +2280,12 @@ inline int mldsa_sign_internal(
     const private_key<K, L> *priv, const uint8_t *msg, size_t msg_len,
     const uint8_t *context_prefix, size_t context_prefix_len,
     const uint8_t *context, size_t context_len,
-    const uint8_t randomizer[BCM_MLDSA_SIGNATURE_RANDOMIZER_BYTES]) {
+    const uint8_t randomizer[BCM_MLDSA_SIGNATURE_RANDOMIZER_BYTES],
+    const matrix<K, L> *precomp_a = nullptr) {
   fips::ensure_sign_self_test();
   return mldsa_sign_internal_no_self_test(
       out_encoded_signature, priv, msg, msg_len, context_prefix,
-      context_prefix_len, context, context_len, randomizer);
+      context_prefix_len, context, context_len, randomizer, precomp_a);
 }
 
 struct prehash_context {
@@ -1938,13 +2323,14 @@ template <int K, int L>
 inline int mldsa_verify_mu_no_self_test(
     const public_key<K> *pub,
     const uint8_t encoded_signature[signature_bytes<K>()],
-    const uint8_t mu[kMuBytes]) {
+    const uint8_t mu[kMuBytes], const matrix<K, L> *precomp_a = nullptr) {
   // Intermediate values, allocated on the heap to allow use when there is a
   // limited amount of stack.
   struct Values {
     enum { kAllowUniquePtr = true };
+    Values() {}
+
     signature<K, L> sign;
-    matrix<K, L> a_ntt;
     vector<L> z_ntt;
     vector<K> az_ntt;
     vector<K> ct1_ntt;
@@ -1960,8 +2346,15 @@ inline int mldsa_verify_mu_no_self_test(
     return 0;
   }
 
-  matrix_expand(&values->a_ntt, pub->rho);
-
+  UniquePtr<matrix<K, L>> expanded_a;
+  if (precomp_a == nullptr) {
+    expanded_a = MakeUnique<matrix<K, L>>();
+    if (expanded_a == nullptr) {
+      return 0;
+    }
+    matrix_expand(expanded_a.get(), pub->rho);
+    precomp_a = expanded_a.get();
+  }
   scalar c_ntt;
   scalar_sample_in_ball_vartime(&c_ntt, values->sign.c_tilde,
                                 sizeof(values->sign.c_tilde), tau<K>());
@@ -1970,16 +2363,13 @@ inline int mldsa_verify_mu_no_self_test(
   OPENSSL_memcpy(&values->z_ntt, &values->sign.z, sizeof(values->z_ntt));
   vector_ntt(&values->z_ntt);
 
-  matrix_mult(&values->az_ntt, &values->a_ntt, &values->z_ntt);
+  matrix_mult_montgomery(&values->az_ntt, precomp_a, &values->z_ntt);
 
-  vector_scale_power2_round(&values->ct1_ntt, &pub->t1);
-  vector_ntt(&values->ct1_ntt);
-
-  vector_mult_scalar(&values->ct1_ntt, &values->ct1_ntt, &c_ntt);
+  vector_mult_scalar_montgomery(&values->ct1_ntt, &pub->t1_ntt, &c_ntt);
 
   vector<K> *const w1 = &values->az_ntt;
   vector_sub(w1, &values->az_ntt, &values->ct1_ntt);
-  vector_inverse_ntt(w1);
+  vector_inverse_ntt_montgomery(w1);
 
   vector_use_hint_vartime(w1, &values->sign.h, w1);
   uint8_t w1_encoded[w1_bytes<K>()];
@@ -1992,8 +2382,7 @@ inline int mldsa_verify_mu_no_self_test(
   BORINGSSL_keccak_absorb(&keccak_ctx, w1_encoded, w1_bytes<K>());
   BORINGSSL_keccak_squeeze(&keccak_ctx, c_tilde, 2 * lambda_bytes<K>());
 
-  uint32_t z_max = vector_max(&values->sign.z);
-  return z_max < static_cast<uint32_t>(gamma1<K>() - beta<K>()) &&
+  return !vector_exceeds_norm(&values->sign.z, gamma1<K>() - beta<K>()) &&
          OPENSSL_memcmp(c_tilde, values->sign.c_tilde, 2 * lambda_bytes<K>()) ==
              0;
 }
@@ -2015,7 +2404,8 @@ inline int mldsa_verify_internal_no_self_test(
     const public_key<K> *pub,
     const uint8_t encoded_signature[signature_bytes<K>()], const uint8_t *msg,
     size_t msg_len, const uint8_t *context_prefix, size_t context_prefix_len,
-    const uint8_t *context, size_t context_len) {
+    const uint8_t *context, size_t context_len,
+    const matrix<K, L> *precomp_a = nullptr) {
   uint8_t mu[kMuBytes];
   BORINGSSL_keccak_st keccak_ctx;
   BORINGSSL_keccak_init(&keccak_ctx, boringssl_shake256);
@@ -2026,7 +2416,8 @@ inline int mldsa_verify_internal_no_self_test(
   BORINGSSL_keccak_absorb(&keccak_ctx, msg, msg_len);
   BORINGSSL_keccak_squeeze(&keccak_ctx, mu, kMuBytes);
 
-  return mldsa_verify_mu_no_self_test<K, L>(pub, encoded_signature, mu);
+  return mldsa_verify_mu_no_self_test<K, L>(pub, encoded_signature, mu,
+                                            precomp_a);
 }
 
 // FIPS 204, Algorithm 8 (`ML-DSA.Verify_internal`).
@@ -2035,11 +2426,12 @@ inline int mldsa_verify_internal(
     const public_key<K> *pub,
     const uint8_t encoded_signature[signature_bytes<K>()], const uint8_t *msg,
     size_t msg_len, const uint8_t *context_prefix, size_t context_prefix_len,
-    const uint8_t *context, size_t context_len) {
+    const uint8_t *context, size_t context_len,
+    const matrix<K, L> *precomp_a = nullptr) {
   fips::ensure_verify_self_test();
   return mldsa_verify_internal_no_self_test<K, L>(
       pub, encoded_signature, msg, msg_len, context_prefix, context_prefix_len,
-      context, context_len);
+      context, context_len, precomp_a);
 }
 
 static_assert(sizeof(MLDSA65_private_key) == sizeof(private_key<6, 5>));
@@ -2073,6 +2465,17 @@ inline prehash_context *prehash_context_from_external_65(
   return reinterpret_cast<prehash_context *>(external);
 }
 
+static_assert(sizeof(BCM_mldsa65_matrix) == sizeof(matrix<6, 5>));
+static_assert(alignof(BCM_mldsa65_matrix) == alignof(matrix<6, 5>));
+
+inline const matrix<6, 5> *matrix_from_external_65(
+    const BCM_mldsa65_matrix *external) {
+  return reinterpret_cast<const matrix<6, 5> *>(external);
+}
+inline matrix<6, 5> *matrix_from_external_65(BCM_mldsa65_matrix *external) {
+  return reinterpret_cast<matrix<6, 5> *>(external);
+}
+
 static_assert(sizeof(MLDSA87_private_key) == sizeof(private_key<8, 7>));
 static_assert(alignof(MLDSA87_private_key) == alignof(private_key<8, 7>));
 inline const private_key<8, 7> *private_key_from_external_87(
@@ -2101,6 +2504,17 @@ inline prehash_context *prehash_context_from_external_87(
   static_assert(sizeof(MLDSA87_prehash) == sizeof(prehash_context));
   static_assert(alignof(MLDSA87_prehash) == alignof(prehash_context));
   return reinterpret_cast<prehash_context *>(external);
+}
+
+static_assert(sizeof(BCM_mldsa87_matrix) == sizeof(matrix<8, 7>));
+static_assert(alignof(BCM_mldsa87_matrix) == alignof(matrix<8, 7>));
+
+inline const matrix<8, 7> *matrix_from_external_87(
+    const BCM_mldsa87_matrix *external) {
+  return reinterpret_cast<const matrix<8, 7> *>(external);
+}
+inline matrix<8, 7> *matrix_from_external_87(BCM_mldsa87_matrix *external) {
+  return reinterpret_cast<matrix<8, 7> *>(external);
 }
 
 static_assert(sizeof(MLDSA44_private_key) == sizeof(private_key<4, 4>));
@@ -2132,6 +2546,17 @@ inline prehash_context *prehash_context_from_external_44(
   static_assert(sizeof(MLDSA44_prehash) == sizeof(prehash_context));
   static_assert(alignof(MLDSA44_prehash) == alignof(prehash_context));
   return reinterpret_cast<prehash_context *>(external);
+}
+
+static_assert(sizeof(BCM_mldsa44_matrix) == sizeof(matrix<4, 4>));
+static_assert(alignof(BCM_mldsa44_matrix) == alignof(matrix<4, 4>));
+
+inline const matrix<4, 4> *matrix_from_external_44(
+    const BCM_mldsa44_matrix *external) {
+  return reinterpret_cast<const matrix<4, 4> *>(external);
+}
+inline matrix<4, 4> *matrix_from_external_44(BCM_mldsa44_matrix *external) {
+  return reinterpret_cast<matrix<4, 4> *>(external);
 }
 
 namespace fips {
@@ -2324,8 +2749,8 @@ bcm_status bssl::BCM_mldsa65_check_key_fips(MLDSA65_private_key *private_key) {
       mldsa::fips::check_key(mldsa::private_key_from_external_65(private_key)));
 }
 
-// Calls |MLDSA_generate_key_external_entropy| with random bytes from
-// |BCM_rand_bytes|.
+// Calls `MLDSA_generate_key_external_entropy` with random bytes from
+// `BCM_rand_bytes`.
 bcm_status bssl::BCM_mldsa65_generate_key(
     uint8_t out_encoded_public_key[MLDSA65_PUBLIC_KEY_BYTES],
     uint8_t out_seed[MLDSA_SEED_BYTES], MLDSA65_private_key *out_private_key) {
@@ -2428,21 +2853,38 @@ bcm_status bssl::BCM_mldsa65_sign_mu_internal(
       msg_rep, randomizer));
 }
 
+void bssl::BCM_mldsa65_expand_matrix(BCM_mldsa65_matrix *out_matrix,
+                                     const MLDSA65_public_key *public_key) {
+  mldsa::matrix_expand(mldsa::matrix_from_external_65(out_matrix),
+                       mldsa::public_key_from_external_65(public_key)->rho);
+}
+
 // ML-DSA signature in randomized mode, filling the random bytes with
-// |BCM_rand_bytes|.
-bcm_status bssl::BCM_mldsa65_sign(
+// `BCM_rand_bytes`.
+bcm_status bssl::BCM_mldsa65_sign_with_matrix(
     uint8_t out_encoded_signature[MLDSA65_SIGNATURE_BYTES],
-    const MLDSA65_private_key *private_key, const uint8_t *msg, size_t msg_len,
-    const uint8_t *context, size_t context_len) {
+    const MLDSA65_private_key *private_key, const BCM_mldsa65_matrix *matrix,
+    const uint8_t *msg, size_t msg_len, const uint8_t *context,
+    size_t context_len) {
   BSSL_CHECK(context_len <= 255);
   uint8_t randomizer[BCM_MLDSA_SIGNATURE_RANDOMIZER_BYTES];
   BCM_rand_bytes(randomizer, sizeof(randomizer));
   CONSTTIME_SECRET(randomizer, sizeof(randomizer));
 
   const uint8_t context_prefix[2] = {0, static_cast<uint8_t>(context_len)};
-  return BCM_mldsa65_sign_internal(
-      out_encoded_signature, private_key, msg, msg_len, context_prefix,
-      sizeof(context_prefix), context, context_len, randomizer);
+  return bcm_as_approved_status(mldsa::mldsa_sign_internal(
+      out_encoded_signature, mldsa::private_key_from_external_65(private_key),
+      msg, msg_len, context_prefix, sizeof(context_prefix), context,
+      context_len, randomizer, mldsa::matrix_from_external_65(matrix)));
+}
+
+bcm_status bssl::BCM_mldsa65_sign(
+    uint8_t out_encoded_signature[MLDSA65_SIGNATURE_BYTES],
+    const MLDSA65_private_key *private_key, const uint8_t *msg, size_t msg_len,
+    const uint8_t *context, size_t context_len) {
+  return BCM_mldsa65_sign_with_matrix(out_encoded_signature, private_key,
+                                      /*matrix=*/nullptr, msg, msg_len, context,
+                                      context_len);
 }
 
 // ML-DSA pre-hashed API: initializing a pre-hashing context.
@@ -2497,15 +2939,25 @@ bcm_status bssl::BCM_mldsa65_verify_message_representative(
 }
 
 // FIPS 204, Algorithm 3 (`ML-DSA.Verify`).
-bcm_status bssl::BCM_mldsa65_verify(
-    const MLDSA65_public_key *public_key,
+bcm_status bssl::BCM_mldsa65_verify_with_matrix(
+    const MLDSA65_public_key *public_key, const BCM_mldsa65_matrix *matrix,
     const uint8_t signature[MLDSA65_SIGNATURE_BYTES], const uint8_t *msg,
     size_t msg_len, const uint8_t *context, size_t context_len) {
   BSSL_CHECK(context_len <= 255);
   const uint8_t context_prefix[2] = {0, static_cast<uint8_t>(context_len)};
-  return BCM_mldsa65_verify_internal(public_key, signature, msg, msg_len,
-                                     context_prefix, sizeof(context_prefix),
-                                     context, context_len);
+  return bcm_as_approved_status(mldsa::mldsa_verify_internal<6, 5>(
+      mldsa::public_key_from_external_65(public_key), signature, msg, msg_len,
+      context_prefix, sizeof(context_prefix), context, context_len,
+      mldsa::matrix_from_external_65(matrix)));
+}
+
+bcm_status bssl::BCM_mldsa65_verify(
+    const MLDSA65_public_key *public_key,
+    const uint8_t signature[MLDSA65_SIGNATURE_BYTES], const uint8_t *msg,
+    size_t msg_len, const uint8_t *context, size_t context_len) {
+  return BCM_mldsa65_verify_with_matrix(public_key, /*matrix=*/nullptr,
+                                        signature, msg, msg_len, context,
+                                        context_len);
 }
 
 bcm_status bssl::BCM_mldsa65_verify_internal(
@@ -2528,7 +2980,7 @@ int bssl::BCM_mldsa65_public_keys_equal(const MLDSA65_public_key *a,
                                         const MLDSA65_public_key *b) {
   auto *a_pub = mldsa::public_key_from_external_65(a);
   auto *b_pub = mldsa::public_key_from_external_65(b);
-  // It is sufficient to compare |public_key_hash|. When importing a public key,
+  // It is sufficient to compare `public_key_hash`. When importing a public key,
   // the hash must be computed. When importing a private key in expanded form
   // (an internal testing-only API), the hash is provided, but we recompute it
   // and check for correctness.
@@ -2564,8 +3016,8 @@ bcm_status bssl::BCM_mldsa87_check_key_fips(MLDSA87_private_key *private_key) {
       mldsa::fips::check_key(mldsa::private_key_from_external_87(private_key)));
 }
 
-// Calls |MLDSA_generate_key_external_entropy| with random bytes from
-// |BCM_rand_bytes|.
+// Calls `MLDSA_generate_key_external_entropy` with random bytes from
+// `BCM_rand_bytes`.
 bcm_status bssl::BCM_mldsa87_generate_key(
     uint8_t out_encoded_public_key[MLDSA87_PUBLIC_KEY_BYTES],
     uint8_t out_seed[MLDSA_SEED_BYTES], MLDSA87_private_key *out_private_key) {
@@ -2668,21 +3120,38 @@ bcm_status bssl::BCM_mldsa87_sign_mu_internal(
       msg_rep, randomizer));
 }
 
+void bssl::BCM_mldsa87_expand_matrix(BCM_mldsa87_matrix *out_matrix,
+                                     const MLDSA87_public_key *public_key) {
+  mldsa::matrix_expand(mldsa::matrix_from_external_87(out_matrix),
+                       mldsa::public_key_from_external_87(public_key)->rho);
+}
+
 // ML-DSA signature in randomized mode, filling the random bytes with
-// |BCM_rand_bytes|.
-bcm_status bssl::BCM_mldsa87_sign(
+// `BCM_rand_bytes`.
+bcm_status bssl::BCM_mldsa87_sign_with_matrix(
     uint8_t out_encoded_signature[MLDSA87_SIGNATURE_BYTES],
-    const MLDSA87_private_key *private_key, const uint8_t *msg, size_t msg_len,
-    const uint8_t *context, size_t context_len) {
+    const MLDSA87_private_key *private_key, const BCM_mldsa87_matrix *matrix,
+    const uint8_t *msg, size_t msg_len, const uint8_t *context,
+    size_t context_len) {
   BSSL_CHECK(context_len <= 255);
   uint8_t randomizer[BCM_MLDSA_SIGNATURE_RANDOMIZER_BYTES];
   BCM_rand_bytes(randomizer, sizeof(randomizer));
   CONSTTIME_SECRET(randomizer, sizeof(randomizer));
 
   const uint8_t context_prefix[2] = {0, static_cast<uint8_t>(context_len)};
-  return BCM_mldsa87_sign_internal(
-      out_encoded_signature, private_key, msg, msg_len, context_prefix,
-      sizeof(context_prefix), context, context_len, randomizer);
+  return bcm_as_approved_status(mldsa::mldsa_sign_internal(
+      out_encoded_signature, mldsa::private_key_from_external_87(private_key),
+      msg, msg_len, context_prefix, sizeof(context_prefix), context,
+      context_len, randomizer, mldsa::matrix_from_external_87(matrix)));
+}
+
+bcm_status bssl::BCM_mldsa87_sign(
+    uint8_t out_encoded_signature[MLDSA87_SIGNATURE_BYTES],
+    const MLDSA87_private_key *private_key, const uint8_t *msg, size_t msg_len,
+    const uint8_t *context, size_t context_len) {
+  return BCM_mldsa87_sign_with_matrix(out_encoded_signature, private_key,
+                                      /*matrix=*/nullptr, msg, msg_len, context,
+                                      context_len);
 }
 
 // ML-DSA pre-hashed API: initializing a pre-hashing context.
@@ -2737,16 +3206,26 @@ bcm_status bssl::BCM_mldsa87_verify_message_representative(
 }
 
 // FIPS 204, Algorithm 3 (`ML-DSA.Verify`).
+bcm_status bssl::BCM_mldsa87_verify_with_matrix(
+    const MLDSA87_public_key *public_key, const BCM_mldsa87_matrix *matrix,
+    const uint8_t signature[MLDSA87_SIGNATURE_BYTES], const uint8_t *msg,
+    size_t msg_len, const uint8_t *context, size_t context_len) {
+  BSSL_CHECK(context_len <= 255);
+  const uint8_t context_prefix[2] = {0, static_cast<uint8_t>(context_len)};
+  return bcm_as_approved_status(mldsa::mldsa_verify_internal<8, 7>(
+      mldsa::public_key_from_external_87(public_key), signature, msg, msg_len,
+      context_prefix, sizeof(context_prefix), context, context_len,
+      mldsa::matrix_from_external_87(matrix)));
+}
+
 bcm_status bssl::BCM_mldsa87_verify(const MLDSA87_public_key *public_key,
                                     const uint8_t *signature,
                                     const uint8_t *msg, size_t msg_len,
                                     const uint8_t *context,
                                     size_t context_len) {
-  BSSL_CHECK(context_len <= 255);
-  const uint8_t context_prefix[2] = {0, static_cast<uint8_t>(context_len)};
-  return BCM_mldsa87_verify_internal(public_key, signature, msg, msg_len,
-                                     context_prefix, sizeof(context_prefix),
-                                     context, context_len);
+  return BCM_mldsa87_verify_with_matrix(public_key, /*matrix=*/nullptr,
+                                        signature, msg, msg_len, context,
+                                        context_len);
 }
 
 bcm_status bssl::BCM_mldsa87_verify_internal(
@@ -2769,7 +3248,7 @@ int bssl::BCM_mldsa87_public_keys_equal(const MLDSA87_public_key *a,
                                         const MLDSA87_public_key *b) {
   auto *a_pub = mldsa::public_key_from_external_87(a);
   auto *b_pub = mldsa::public_key_from_external_87(b);
-  // It is sufficient to compare |public_key_hash|. When importing a public key,
+  // It is sufficient to compare `public_key_hash`. When importing a public key,
   // the hash must be computed. When importing a private key in expanded form
   // (an internal testing-only API), the hash is provided, but we recompute it
   // and check for correctness.
@@ -2805,8 +3284,8 @@ bcm_status bssl::BCM_mldsa44_check_key_fips(MLDSA44_private_key *private_key) {
       mldsa::fips::check_key(mldsa::private_key_from_external_44(private_key)));
 }
 
-// Calls |MLDSA_generate_key_external_entropy| with random bytes from
-// |BCM_rand_bytes|.
+// Calls `MLDSA_generate_key_external_entropy` with random bytes from
+// `BCM_rand_bytes`.
 bcm_status bssl::BCM_mldsa44_generate_key(
     uint8_t out_encoded_public_key[MLDSA44_PUBLIC_KEY_BYTES],
     uint8_t out_seed[MLDSA_SEED_BYTES], MLDSA44_private_key *out_private_key) {
@@ -2909,21 +3388,38 @@ bcm_status bssl::BCM_mldsa44_sign_mu_internal(
       msg_rep, randomizer));
 }
 
+void bssl::BCM_mldsa44_expand_matrix(BCM_mldsa44_matrix *out_matrix,
+                                     const MLDSA44_public_key *public_key) {
+  mldsa::matrix_expand(mldsa::matrix_from_external_44(out_matrix),
+                       mldsa::public_key_from_external_44(public_key)->rho);
+}
+
 // ML-DSA signature in randomized mode, filling the random bytes with
-// |BCM_rand_bytes|.
-bcm_status bssl::BCM_mldsa44_sign(
+// `BCM_rand_bytes`.
+bcm_status bssl::BCM_mldsa44_sign_with_matrix(
     uint8_t out_encoded_signature[MLDSA44_SIGNATURE_BYTES],
-    const MLDSA44_private_key *private_key, const uint8_t *msg, size_t msg_len,
-    const uint8_t *context, size_t context_len) {
+    const MLDSA44_private_key *private_key, const BCM_mldsa44_matrix *matrix,
+    const uint8_t *msg, size_t msg_len, const uint8_t *context,
+    size_t context_len) {
   BSSL_CHECK(context_len <= 255);
   uint8_t randomizer[BCM_MLDSA_SIGNATURE_RANDOMIZER_BYTES];
   BCM_rand_bytes(randomizer, sizeof(randomizer));
   CONSTTIME_SECRET(randomizer, sizeof(randomizer));
 
   const uint8_t context_prefix[2] = {0, static_cast<uint8_t>(context_len)};
-  return BCM_mldsa44_sign_internal(
-      out_encoded_signature, private_key, msg, msg_len, context_prefix,
-      sizeof(context_prefix), context, context_len, randomizer);
+  return bcm_as_approved_status(mldsa::mldsa_sign_internal(
+      out_encoded_signature, mldsa::private_key_from_external_44(private_key),
+      msg, msg_len, context_prefix, sizeof(context_prefix), context,
+      context_len, randomizer, mldsa::matrix_from_external_44(matrix)));
+}
+
+bcm_status bssl::BCM_mldsa44_sign(
+    uint8_t out_encoded_signature[MLDSA44_SIGNATURE_BYTES],
+    const MLDSA44_private_key *private_key, const uint8_t *msg, size_t msg_len,
+    const uint8_t *context, size_t context_len) {
+  return BCM_mldsa44_sign_with_matrix(out_encoded_signature, private_key,
+                                      /*matrix=*/nullptr, msg, msg_len, context,
+                                      context_len);
 }
 
 // ML-DSA pre-hashed API: initializing a pre-hashing context.
@@ -2978,16 +3474,26 @@ bcm_status bssl::BCM_mldsa44_verify_message_representative(
 }
 
 // FIPS 204, Algorithm 3 (`ML-DSA.Verify`).
+bcm_status bssl::BCM_mldsa44_verify_with_matrix(
+    const MLDSA44_public_key *public_key, const BCM_mldsa44_matrix *matrix,
+    const uint8_t signature[MLDSA44_SIGNATURE_BYTES], const uint8_t *msg,
+    size_t msg_len, const uint8_t *context, size_t context_len) {
+  BSSL_CHECK(context_len <= 255);
+  const uint8_t context_prefix[2] = {0, static_cast<uint8_t>(context_len)};
+  return bcm_as_approved_status(mldsa::mldsa_verify_internal<4, 4>(
+      mldsa::public_key_from_external_44(public_key), signature, msg, msg_len,
+      context_prefix, sizeof(context_prefix), context, context_len,
+      mldsa::matrix_from_external_44(matrix)));
+}
+
 bcm_status bssl::BCM_mldsa44_verify(const MLDSA44_public_key *public_key,
                                     const uint8_t *signature,
                                     const uint8_t *msg, size_t msg_len,
                                     const uint8_t *context,
                                     size_t context_len) {
-  BSSL_CHECK(context_len <= 255);
-  const uint8_t context_prefix[2] = {0, static_cast<uint8_t>(context_len)};
-  return BCM_mldsa44_verify_internal(public_key, signature, msg, msg_len,
-                                     context_prefix, sizeof(context_prefix),
-                                     context, context_len);
+  return BCM_mldsa44_verify_with_matrix(public_key, /*matrix=*/nullptr,
+                                        signature, msg, msg_len, context,
+                                        context_len);
 }
 
 bcm_status bssl::BCM_mldsa44_verify_internal(
@@ -3010,7 +3516,7 @@ int bssl::BCM_mldsa44_public_keys_equal(const MLDSA44_public_key *a,
                                         const MLDSA44_public_key *b) {
   auto *a_pub = mldsa::public_key_from_external_44(a);
   auto *b_pub = mldsa::public_key_from_external_44(b);
-  // It is sufficient to compare |public_key_hash|. When importing a public key,
+  // It is sufficient to compare `public_key_hash`. When importing a public key,
   // the hash must be computed. When importing a private key in expanded form
   // (an internal testing-only API), the hash is provided, but we recompute it
   // and check for correctness.

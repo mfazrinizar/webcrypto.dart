@@ -22,8 +22,6 @@
 #include <openssl/mem.h>
 #include <openssl/rsa.h>
 
-#include "../internal.h"
-
 
 using namespace bssl;
 
@@ -72,7 +70,7 @@ static int bn_print(BIO *bp, const char *name, const BIGNUM *num, int off) {
     return 0;
   }
 
-  // Print |num| in hex, adding a leading zero, as in ASN.1, if the high bit
+  // Print `num` in hex, adding a leading zero, as in ASN.1, if the high bit
   // is set.
   //
   // TODO(davidben): Do we need to do this? We already print "(Negative)" above
@@ -254,9 +252,8 @@ static const EVP_PKEY_PRINT_METHOD *find_method(int type) {
 
 static int print_unsupported(BIO *out, const EVP_PKEY *pkey, int indent,
                              const char *kstr) {
-  BIO_indent(out, indent, 128);
-  BIO_printf(out, "%s algorithm unsupported\n", kstr);
-  return 1;
+  return BIO_indent(out, indent, 128) &&
+         BIO_printf(out, "%s algorithm unsupported\n", kstr) > 0;
 }
 
 int EVP_PKEY_print_public(BIO *out, const EVP_PKEY *pkey, int indent,
