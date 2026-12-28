@@ -47,7 +47,7 @@ uint8_t *HMAC(const EVP_MD *evp_md, const void *key, size_t key_len,
     return nullptr;
   }
 
-  HMAC_verify_service_indicator(evp_md);
+  HMAC_verify_service_indicator(evp_md, key_len);
   return out;
 }
 
@@ -56,6 +56,7 @@ void HMAC_CTX_init(HMAC_CTX *ctx) {
   EVP_MD_CTX_init(&ctx->i_ctx);
   EVP_MD_CTX_init(&ctx->o_ctx);
   EVP_MD_CTX_init(&ctx->md_ctx);
+  ctx->key_len = 0;
 }
 
 HMAC_CTX *HMAC_CTX_new() {
@@ -98,10 +99,10 @@ int HMAC_Init_ex(HMAC_CTX *ctx, const void *key, size_t key_len,
     md = ctx->md;
   }
 
-  // If either |key| is non-NULL or |md| has changed, initialize with a new key
+  // If either `key` is non-NULL or `md` has changed, initialize with a new key
   // rather than rewinding the previous one.
   //
-  // TODO(davidben,eroman): Passing the previous |md| with a NULL |key| is
+  // TODO(davidben,eroman): Passing the previous `md` with a NULL `key` is
   // ambiguous between using the empty key and reusing the previous key. There
   // exist callers which intend the latter, but the former is an awkward edge
   // case. Fix to API to avoid this.
@@ -145,6 +146,7 @@ int HMAC_Init_ex(HMAC_CTX *ctx, const void *key, size_t key_len,
     }
 
     ctx->md = md;
+    ctx->key_len = key_len;
   }
 
   ret = EVP_MD_CTX_copy_ex(&ctx->md_ctx, &ctx->i_ctx);
@@ -165,7 +167,7 @@ int HMAC_Final(HMAC_CTX *ctx, uint8_t *out, unsigned int *out_len) {
 
   FIPS_service_indicator_lock_state();
   // TODO(davidben): The only thing that can officially fail here is
-  // |EVP_MD_CTX_copy_ex|, but even that should be impossible in this case.
+  // `EVP_MD_CTX_copy_ex`, but even that should be impossible in this case.
   if (!EVP_DigestFinal_ex(&ctx->md_ctx, buf, &i) ||
       !EVP_MD_CTX_copy_ex(&ctx->md_ctx, &ctx->o_ctx) ||
       !EVP_DigestUpdate(&ctx->md_ctx, buf, i) ||
@@ -178,7 +180,7 @@ int HMAC_Final(HMAC_CTX *ctx, uint8_t *out, unsigned int *out_len) {
 out:
   FIPS_service_indicator_unlock_state();
   if (ret) {
-    HMAC_verify_service_indicator(ctx->md);
+    HMAC_verify_service_indicator(ctx->md, ctx->key_len);
   } else if (out_len) {
     *out_len = 0;
   }
@@ -197,6 +199,7 @@ int HMAC_CTX_copy_ex(HMAC_CTX *dest, const HMAC_CTX *src) {
   }
 
   dest->md = src->md;
+  dest->key_len = src->key_len;
   return 1;
 }
 
